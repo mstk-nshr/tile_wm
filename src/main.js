@@ -409,7 +409,9 @@ async function addAppToAppsBar(path) {
   const apps = config.apps || (config.apps = []);
   const norm = (s) => s.toLowerCase();
   if (apps.some((a) => norm(a.path) === norm(path))) return;
-  apps.push({ path, args: [] });
+  // Working directory: the executable's parent folder
+  const work_dir = path.replace(/[\\/][^\\/]*$/, "");
+  apps.push(work_dir && work_dir !== path ? { path, args: [], work_dir } : { path, args: [] });
   try {
     await invoke("update_config", { newConfig: config });
   } catch (err) {
