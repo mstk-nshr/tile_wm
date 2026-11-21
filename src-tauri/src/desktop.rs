@@ -336,6 +336,8 @@ unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BO
 pub struct DesktopApp {
     pub hwnd: isize,
     pub process_name: String,
+    #[serde(default)]
+    pub process_path: String,
     pub icon_base64: Option<String>,
     /// True if the icon was obtained from a UWP package (AppxManifest Square*Logo).
     /// UWP logos typically contain generous padding, so the frontend may want
@@ -952,6 +954,7 @@ pub fn get_all_desktops_apps(
                     apps.push(DesktopApp {
                         hwnd: hwnd.0 as isize,
                         process_name: process_name.clone(),
+                        process_path: process_path.clone(),
                         icon_base64,
                         is_uwp,
                         is_minimized,

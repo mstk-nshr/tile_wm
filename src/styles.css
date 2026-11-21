@@ -184,6 +184,20 @@ img {
   gap: 2px;
 }
 
+/* While dragging a window icon, always show apps-section as a drop target */
+.dragging-active #apps-section {
+  display: flex !important;
+  min-width: var(--btn-size, 28px);
+  min-height: var(--btn-size, 28px);
+  -webkit-app-region: no-drag !important;
+  outline: 1px dashed rgba(255, 255, 255, 0.4);
+}
+
+#apps-section.drag-hover {
+  background: rgba(255, 255, 255, 0.2);
+  outline: 1px solid rgba(255, 255, 255, 0.7);
+}
+
 .app-btn {
   display: flex;
   align-items: center;

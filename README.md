@@ -73,6 +73,12 @@ Automatically arranges windows on the active virtual desktop according to the se
 - Dragging an application icon on the taskbar to another desktop button moves that window to the destination virtual desktop
 - Automatically switches to the destination desktop and focuses the moved window
 
+### 🚀 App Launcher Bar (apps-bar)
+
+- Drag an application icon from the desktop icon bar and drop it onto the apps-bar area to add a launcher button for that app (saved to `config.toml` as an `[[apps]]` entry; duplicates are ignored)
+- Only the executable path is registered; arguments and working directory are not carried over (edit `config.toml` to add them)
+- Middle-click (mouse wheel button) a launcher button to remove it from the apps-bar
+
 ### ⌨️ Hotkeys
 
 Using a low-level keyboard hook (`WH_KEYBOARD_LL`), the following hotkeys are provided application-wide:

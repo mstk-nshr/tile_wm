@@ -339,6 +339,26 @@ async function renderAppsSection() {
       }
     });
 
+    // Middle-click removes this app from the apps bar
+    btn.addEventListener("auxclick", async (e) => {
+      if (e.button !== 1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = config.apps.indexOf(app);
+      if (idx < 0) return;
+      config.apps.splice(idx, 1);
+      try {
+        await invoke("update_config", { newConfig: config });
+      } catch (err) {
+        console.error("update_config failed:", err);
+      }
+      await renderAppsSection();
+    });
+    // Prevent middle-click autoscroll
+    btn.addEventListener("mousedown", (e) => {
+      if (e.button === 1) e.preventDefault();
+    });
+
     appsSection.appendChild(btn);
 
     // Fetch app icon asynchronously
@@ -382,6 +402,22 @@ function updateTilingIcons() {
   }
 }
 
+let draggingAppPath = "";
+
+async function addAppToAppsBar(path) {
+  if (!path || !config) return;
+  const apps = config.apps || (config.apps = []);
+  const norm = (s) => s.toLowerCase();
+  if (apps.some((a) => norm(a.path) === norm(path))) return;
+  apps.push({ path, args: [] });
+  try {
+    await invoke("update_config", { newConfig: config });
+  } catch (err) {
+    console.error("update_config failed:", err);
+  }
+  await renderAppsSection();
+}
+
 let globalDnDInitialized = false;
 function setupGlobalDragAndDrop() {
   if (globalDnDInitialized) return;
@@ -396,6 +432,8 @@ function setupGlobalDragAndDrop() {
 
   document.addEventListener("dragenter", (e) => {
     e.preventDefault();
+    document.getElementById("apps-section")?.classList.toggle(
+      "drag-hover", !!e.target.closest("#apps-section"));
     document.querySelectorAll(".desktop-item-container, .float-desktop-btn").forEach(el => {
       el.classList.remove("drag-hover");
     });
@@ -423,6 +461,7 @@ function setupGlobalDragAndDrop() {
   });
 
   document.addEventListener("dragend", () => {
+    document.getElementById("apps-section")?.classList.remove("drag-hover");
     document.querySelectorAll(".desktop-item-container, .float-desktop-btn").forEach(el => {
       el.classList.remove("drag-hover");
     });
@@ -438,6 +477,15 @@ function setupGlobalDragAndDrop() {
 
     const hwndStr = e.dataTransfer.getData("text");
     const hwnd = parseInt(hwndStr, 10);
+
+    const appsSec = document.getElementById("apps-section");
+    if (appsSec) appsSec.classList.remove("drag-hover");
+    if (e.target.closest("#apps-section")) {
+      const path = draggingAppPath;
+      draggingAppPath = "";
+      await addAppToAppsBar(path);
+      return;
+    }
 
     const container = e.target.closest(".desktop-item-container");
     const floatBtn = e.target.closest(".float-desktop-btn");
@@ -658,6 +706,7 @@ async function updateDesktopIcons() {
               btn.classList.add("dragging");
               taskbar.classList.add("dragging-active");
               e.dataTransfer.setData("text", app.hwnd.toString());
+              draggingAppPath = app.process_path || "";
               e.dataTransfer.effectAllowed = "move";
             });
             btn.addEventListener("dragend", () => {
