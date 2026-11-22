@@ -14,6 +14,7 @@ export default defineConfig({
       input: {
         main: "index.html",
         menu: "menu.html",
+        folder: "folder.html",
       },
     },
   },

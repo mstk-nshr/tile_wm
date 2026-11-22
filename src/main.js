@@ -168,6 +168,15 @@ async function init() {
     console.error("fit-error listen failed:", e);
   }
 
+  try {
+    await listen("apps-changed", async () => {
+      try { config = await invoke("get_config"); } catch (e) { return; }
+      await renderAppsSection();
+    });
+  } catch (e) {
+    console.error("apps-changed listen failed:", e);
+  }
+
   updateDesktopIcons();
   setInterval(updateDesktopIcons, 2000);
 
@@ -314,46 +323,88 @@ async function renderAppsSection() {
   appsSection.style.display = "flex";
 
   for (const app of apps) {
+    const isFolder = Array.isArray(app.children) && app.children.length > 0;
     const btn = document.createElement("button");
-    btn.className = "app-btn";
-    
-    // Extract display title from exe filename or path
-    const fileName = app.path.split(/[/\\]/).pop() || app.path;
-    const title = fileName.replace(/\.exe$/i, "");
-    btn.title = `${title}${app.args && app.args.length > 0 ? " " + app.args.join(" ") : ""}`;
+    btn.className = isFolder ? "app-btn folder-btn" : "app-btn";
+    btn.draggable = true;
+
+    const baseName = (p) => (p.split(/[/\\]/).pop() || p).replace(/\.exe$/i, "");
+    const title = isFolder ? app.children.map((c) => baseName(c.path)).join(", ") : baseName(app.path);
+    btn.title = isFolder
+      ? title
+      : `${title}${app.args && app.args.length > 0 ? " " + app.args.join(" ") : ""}`;
 
     const iconSpan = document.createElement("span");
     iconSpan.className = "icon";
-
     btn.appendChild(iconSpan);
 
-    btn.addEventListener("click", async () => {
-      try {
-        await invoke("launch_app", {
-          path: app.path,
-          args: app.args || [],
-          workDir: app.work_dir || null,
-        });
-      } catch (err) {
-        console.error("launch_app failed:", err);
-      }
+    // ── Drag & drop between apps-bar icons (merge into folder) ──
+    btn.addEventListener("dragstart", (e) => {
+      draggingBarApp = app;
+      draggingAppPath = "";
+      e.dataTransfer.setData("text", "app-bar");
+      e.dataTransfer.effectAllowed = "move";
+      btn.classList.add("dragging");
     });
-
-    // Middle-click removes this app from the apps bar
-    btn.addEventListener("auxclick", async (e) => {
-      if (e.button !== 1) return;
+    btn.addEventListener("dragend", () => {
+      draggingBarApp = null;
+      btn.classList.remove("dragging");
+      document.querySelectorAll(".app-btn.drop-target").forEach((el) => el.classList.remove("drop-target"));
+    });
+    const canDrop = () => draggingBarApp && draggingBarApp !== app;
+    btn.addEventListener("dragenter", () => { if (canDrop()) btn.classList.add("drop-target"); });
+    btn.addEventListener("dragover", () => { if (canDrop()) btn.classList.add("drop-target"); });
+    btn.addEventListener("dragleave", (e) => {
+      if (!btn.contains(e.relatedTarget)) btn.classList.remove("drop-target");
+    });
+    btn.addEventListener("drop", async (e) => {
+      if (!canDrop()) return;
       e.preventDefault();
       e.stopPropagation();
-      const idx = config.apps.indexOf(app);
-      if (idx < 0) return;
-      config.apps.splice(idx, 1);
-      try {
-        await invoke("update_config", { newConfig: config });
-      } catch (err) {
-        console.error("update_config failed:", err);
-      }
-      await renderAppsSection();
+      btn.classList.remove("drop-target");
+      const dragged = draggingBarApp;
+      draggingBarApp = null;
+      await mergeApps(dragged, app);
     });
+
+    if (isFolder) {
+      // Hover → popup with all apps in the folder
+      let hoverTimer = null;
+      btn.addEventListener("mouseenter", () => {
+        if (draggingBarApp) return;
+        clearTimeout(hoverTimer);
+        hoverTimer = setTimeout(() => showFolderPopup(btn, app), 150);
+      });
+      btn.addEventListener("mouseleave", () => clearTimeout(hoverTimer));
+    } else {
+      btn.addEventListener("click", async () => {
+        try {
+          await invoke("launch_app", {
+            path: app.path,
+            args: app.args || [],
+            workDir: app.work_dir || null,
+          });
+        } catch (err) {
+          console.error("launch_app failed:", err);
+        }
+      });
+
+      // Middle-click removes this app from the apps bar
+      btn.addEventListener("auxclick", async (e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = config.apps.indexOf(app);
+        if (idx < 0) return;
+        config.apps.splice(idx, 1);
+        try {
+          await invoke("update_config", { newConfig: config });
+        } catch (err) {
+          console.error("update_config failed:", err);
+        }
+        await renderAppsSection();
+      });
+    }
     // Prevent middle-click autoscroll
     btn.addEventListener("mousedown", (e) => {
       if (e.button === 1) e.preventDefault();
@@ -361,20 +412,34 @@ async function renderAppsSection() {
 
     appsSection.appendChild(btn);
 
-    // Fetch app icon asynchronously
-    try {
-      const iconB64 = await invoke("get_app_icon", { path: app.path });
-      if (iconB64) {
+    // Fetch app icon(s) asynchronously
+    if (isFolder) {
+      const grid = document.createElement("span");
+      grid.className = "folder-grid";
+      iconSpan.appendChild(grid);
+      for (const child of app.children.slice(0, 4)) {
+        const cell = document.createElement("span");
+        cell.className = "folder-cell";
+        grid.appendChild(cell);
+        const src = await getAppIcon(child.path);
+        if (src) {
+          const img = document.createElement("img");
+          img.src = src;
+          img.draggable = false;
+          cell.appendChild(img);
+        }
+      }
+    } else {
+      const src = await getAppIcon(app.path);
+      if (src) {
         const img = document.createElement("img");
-        img.src = iconB64;
+        img.src = src;
         img.alt = title;
+        img.draggable = false;
         iconSpan.appendChild(img);
       } else {
-        // Fallback: initial letter
         iconSpan.textContent = title.charAt(0).toUpperCase() || "A";
       }
-    } catch (e) {
-      iconSpan.textContent = title.charAt(0).toUpperCase() || "A";
     }
   }
 
@@ -511,6 +576,71 @@ function setupGlobalDragAndDrop() {
   });
 }
 
+// ─── Apps-bar folders ──────────────────────────────────────────────────────
+let draggingBarApp = null;
+const appIconCache = new Map();
+
+async function getAppIcon(path) {
+  if (appIconCache.has(path)) return appIconCache.get(path);
+  try {
+    const b64 = await invoke("get_app_icon", { path });
+    if (b64) appIconCache.set(path, b64);
+    return b64 || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function saveApps() {
+  try {
+    await invoke("update_config", { newConfig: config });
+  } catch (err) {
+    console.error("update_config failed:", err);
+  }
+  await renderAppsSection();
+}
+
+// Drop `dragged` onto `target`: create a folder from two apps, or add to an existing folder.
+async function mergeApps(dragged, target) {
+  const apps = config?.apps;
+  if (!apps) return;
+  const di = apps.indexOf(dragged);
+  const ti = apps.indexOf(target);
+  if (di < 0 || ti < 0 || di === ti) return;
+  const flat = (a) => (Array.isArray(a.children) && a.children.length > 0 ? a.children : [a]);
+  if (Array.isArray(target.children) && target.children.length > 0) {
+    target.children.push(...flat(dragged));
+  } else {
+    apps[ti] = { path: "", args: [], children: [target, ...flat(dragged)] };
+  }
+  apps.splice(di, 1);
+  await saveApps();
+}
+
+async function showFolderPopup(btn, folder) {
+  const index = config.apps.indexOf(folder);
+  if (index < 0) return;
+  const r = btn.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const pos = await getCurrentWindow().outerPosition();
+  const cell = config.bar_height - 2;
+  const n = folder.children.length;
+  const cols = Math.min(n, 4);
+  const rows = Math.ceil(n / 4);
+  try {
+    await invoke("show_folder_popup", {
+      index,
+      x: Math.round(pos.x + r.left * dpr),
+      y: Math.round(pos.y + r.top * dpr),
+      w: Math.round(r.width * dpr),
+      h: Math.round(r.height * dpr),
+      popW: Math.round((cols * cell + (cols - 1) * 2 + 12 + 2) * dpr),
+      popH: Math.round((rows * cell + (rows - 1) * 2 + 12 + 2) * dpr),
+    });
+  } catch (err) {
+    console.error("show_folder_popup failed:", err);
+  }
+}
 // ─── Desktop ──────────────────────────────────────────────────────────────
 function createDesktopButtons(desktopList) {
   desktopSection.innerHTML = "";

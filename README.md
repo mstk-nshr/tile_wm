@@ -78,6 +78,11 @@ Automatically arranges windows on the active virtual desktop according to the se
 - Drag an application icon from the desktop icon bar and drop it onto the apps-bar area to add a launcher button for that app (saved to `config.toml` as an `[[apps]]` entry; duplicates are ignored)
 - The executable path is registered, with its folder as the working directory (`work_dir`); arguments are not carried over (edit `config.toml` to add them)
 - Middle-click (mouse wheel button) a launcher button to remove it from the apps-bar
+- **Folders**: Drag an apps-bar icon and drop it onto another apps-bar icon to merge them into a folder. Dropping an icon onto a folder icon adds that app to the folder
+  - The folder icon is a Android-home-screen-style composite of up to 4 of its app icons (2×2)
+  - Hover over a folder icon to show a popup with all apps in the folder; click an app icon to launch it, middle-click it to remove it from the folder
+  - When a folder is left with a single app it reverts to a normal launcher button; an empty folder is deleted
+  - Folders are saved in `config.toml` as an `[[apps]]` entry with nested `[[apps.children]]` entries
 
 ### ⌨️ Hotkeys
 
@@ -254,6 +259,7 @@ tile_wm/
         ├── desktop.rs          # Virtual desktop management (registry / COM / winvd)
         ├── tiling.rs           # Tiling layout calculation engine
         ├── commands.rs         # Tauri IPC commands (frontend ↔ backend)
+        ├── folder_popup.rs     # apps-bar folder hover popup window
         ├── hotkey.rs           # Global hotkeys (WH_KEYBOARD_LL)
         └── win_event.rs        # Window increase/decrease detection & automatic tiling
 ```

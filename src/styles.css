@@ -487,3 +487,24 @@ img {
 .desktop-thumbnail-canvas.hidden {
   display: none !important;
 }
+/* ─── Apps-bar folders ─── */
+.app-btn.drop-target {
+  background: rgb(var(--button-highlight-bg-rgb, 255, 255, 255));
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.6);
+}
+.app-btn.dragging { opacity: 0.4; }
+.folder-btn { background: rgba(255, 255, 255, 0.12); }
+.folder-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 1px;
+  width: var(--icon-size, 18px);
+  height: var(--icon-size, 18px);
+}
+.folder-cell { display: flex; align-items: center; justify-content: center; }
+.app-btn .folder-cell img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}

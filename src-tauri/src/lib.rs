@@ -2,6 +2,7 @@ mod app_bar;
 mod commands;
 mod config;
 mod desktop;
+mod folder_popup;
 mod hotkey;
 pub mod tiling;
 mod win_event;
@@ -160,6 +161,11 @@ pub fn run() {
             commands::open_help_url,
             commands::show_menu_window,
             commands::hide_menu_window,
+            folder_popup::show_folder_popup,
+            folder_popup::hide_folder_popup,
+            folder_popup::resize_folder_popup,
+            folder_popup::get_folder_popup_index,
+            folder_popup::notify_apps_changed,
             commands::quit_app,
             commands::reload_app,
             commands::set_window_size,

@@ -9,6 +9,9 @@ pub struct AppConfig {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<String>,
+    /// Non-empty => this entry is a folder containing these apps (path is unused).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<AppConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
