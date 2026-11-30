@@ -37,7 +37,7 @@ body {
 .stack-tab {
   flex: 1 1 0;
   min-width: 72px;
-  max-width: 240px;
+  max-width: var(--tab-max-width, 240px);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -80,6 +80,6 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11.5px;
+  font-size: var(--tab-font-size, 12px);
   line-height: 1;
 }

@@ -36,6 +36,15 @@ pub struct Config {
     pub left_spacing: i32,
     pub right_spacing: i32,
     pub inner_spacing: i32,
+    pub stack_enabled: bool,
+    pub stack_bar_height: i32,
+    pub stack_bar_bg_rgba: [u8; 4],
+    pub stack_tab_fg_rgb: [u8; 3],
+    pub stack_tab_bg_rgb: [u8; 3],
+    pub stack_tab_active_fg_rgb: [u8; 3],
+    pub stack_tab_active_bg_rgb: [u8; 3],
+    pub stack_tab_max_width: i32,
+    pub stack_tab_font_size: i32,
     pub apps: Vec<AppConfig>,
 }
 
@@ -74,6 +83,15 @@ impl Default for Config {
             left_spacing: 10,
             right_spacing: 10,
             inner_spacing: 10,
+            stack_enabled: true,
+            stack_bar_height: 28,
+            stack_bar_bg_rgba: [32, 32, 32, 245],
+            stack_tab_fg_rgb: [180, 180, 180],
+            stack_tab_bg_rgb: [32, 32, 32],
+            stack_tab_active_fg_rgb: [255, 255, 255],
+            stack_tab_active_bg_rgb: [53, 155, 234],
+            stack_tab_max_width: 240,
+            stack_tab_font_size: 12,
             apps: vec![],
         }
     }

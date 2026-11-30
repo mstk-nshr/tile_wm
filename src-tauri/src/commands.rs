@@ -35,6 +35,15 @@ pub struct ConfigResponse {
     pub left_spacing: i32,
     pub right_spacing: i32,
     pub inner_spacing: i32,
+    pub stack_enabled: bool,
+    pub stack_bar_height: i32,
+    pub stack_bar_bg_rgba: [u8; 4],
+    pub stack_tab_fg_rgb: [u8; 3],
+    pub stack_tab_bg_rgb: [u8; 3],
+    pub stack_tab_active_fg_rgb: [u8; 3],
+    pub stack_tab_active_bg_rgb: [u8; 3],
+    pub stack_tab_max_width: i32,
+    pub stack_tab_font_size: i32,
     pub apps: Vec<config::AppConfig>,
 }
 
@@ -61,6 +70,15 @@ pub fn get_config(state: State<AppState>) -> ConfigResponse {
         left_spacing: config.left_spacing,
         right_spacing: config.right_spacing,
         inner_spacing: config.inner_spacing,
+        stack_enabled: config.stack_enabled,
+        stack_bar_height: config.stack_bar_height,
+        stack_bar_bg_rgba: config.stack_bar_bg_rgba,
+        stack_tab_fg_rgb: config.stack_tab_fg_rgb,
+        stack_tab_bg_rgb: config.stack_tab_bg_rgb,
+        stack_tab_active_fg_rgb: config.stack_tab_active_fg_rgb,
+        stack_tab_active_bg_rgb: config.stack_tab_active_bg_rgb,
+        stack_tab_max_width: config.stack_tab_max_width,
+        stack_tab_font_size: config.stack_tab_font_size,
         apps: config.apps.clone(),
     }
 }
@@ -90,6 +108,15 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
         config.left_spacing = new_config.left_spacing;
         config.right_spacing = new_config.right_spacing;
         config.inner_spacing = new_config.inner_spacing;
+        config.stack_enabled = new_config.stack_enabled;
+        config.stack_bar_height = new_config.stack_bar_height;
+        config.stack_bar_bg_rgba = new_config.stack_bar_bg_rgba;
+        config.stack_tab_fg_rgb = new_config.stack_tab_fg_rgb;
+        config.stack_tab_bg_rgb = new_config.stack_tab_bg_rgb;
+        config.stack_tab_active_fg_rgb = new_config.stack_tab_active_fg_rgb;
+        config.stack_tab_active_bg_rgb = new_config.stack_tab_active_bg_rgb;
+        config.stack_tab_max_width = new_config.stack_tab_max_width;
+        config.stack_tab_font_size = new_config.stack_tab_font_size;
         config.apps = new_config.apps;
         config::save_config(&config);
     }
@@ -317,14 +344,15 @@ pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
         .copied()
         .unwrap_or(0);
     let n = tiles.len().min(filtered.len());
-    let has_stack = filtered.len() > tiles.len() && !tiles.is_empty();
+    let has_stack = config.stack_enabled && filtered.len() > tiles.len() && !tiles.is_empty();
 
     if has_stack {
         let scale = app
             .get_webview_window("main")
             .and_then(|w| w.scale_factor().ok())
             .unwrap_or(1.0);
-        let tab_bar_h = (crate::stack_bar::TAB_BAR_HEIGHT as f64 * scale).round() as i32;
+        let logical_bar_h = config.stack_bar_height.max(16);
+        let tab_bar_h = (logical_bar_h as f64 * scale).round() as i32;
 
         let main_tile = &tiles[0];
         let bar_rect = (main_tile.x, main_tile.y, main_tile.width, tab_bar_h);

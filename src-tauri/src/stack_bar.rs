@@ -9,9 +9,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::tiling::TilingMode;
 use crate::AppState;
 
-/// Logical height (px) of the stack tab-bar.
-pub const TAB_BAR_HEIGHT: i32 = 28;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StackWindowItem {
     pub hwnd: isize,

@@ -8,32 +8,44 @@ async function applyTheme() {
     const config = await invoke("get_config");
     if (!config) return;
 
-    if (config.window_bg_rgba) {
-      const [r, g, b, a] = config.window_bg_rgba;
+    const barBg = config.stack_bar_bg_rgba || config.window_bg_rgba;
+    if (barBg) {
+      const [r, g, b, a] = barBg;
       tabBar.style.setProperty("--bar-bg", `rgba(${r}, ${g}, ${b}, ${a / 255})`);
     }
-    if (config.button_fg_rgb) {
-      tabBar.style.setProperty("--button-fg-rgb", config.button_fg_rgb.join(", "));
+    const fgRgb = config.stack_tab_fg_rgb || config.button_fg_rgb;
+    if (fgRgb) {
+      tabBar.style.setProperty("--button-fg-rgb", fgRgb.join(", "));
     }
-    if (config.button_bg_rgb) {
-      tabBar.style.setProperty("--button-bg-rgb", config.button_bg_rgb.join(", "));
+    const bgRgb = config.stack_tab_bg_rgb || config.button_bg_rgb;
+    if (bgRgb) {
+      tabBar.style.setProperty("--button-bg-rgb", bgRgb.join(", "));
     }
-    if (config.button_highlight_fg_rgb && config.button_highlight_bg_rgb) {
-      const fg = config.button_highlight_fg_rgb;
-      const bg = config.button_highlight_bg_rgb;
-      const sameColor = fg[0] === bg[0] && fg[1] === bg[1] && fg[2] === bg[2];
+    const activeFg = config.stack_tab_active_fg_rgb || config.button_highlight_fg_rgb;
+    const activeBg = config.stack_tab_active_bg_rgb || config.button_highlight_bg_rgb;
+    if (activeFg && activeBg) {
+      const sameColor =
+        activeFg[0] === activeBg[0] &&
+        activeFg[1] === activeBg[1] &&
+        activeFg[2] === activeBg[2];
 
       if (sameColor) {
         tabBar.style.setProperty("--tab-active-bg", "rgba(255, 255, 255, 0.18)");
         tabBar.style.setProperty("--tab-hover-bg", "rgba(255, 255, 255, 0.10)");
-        tabBar.style.setProperty("--tab-active-fg", `rgb(${fg.join(", ")})`);
-        tabBar.style.setProperty("--tab-accent", `rgb(${fg.join(", ")})`);
+        tabBar.style.setProperty("--tab-active-fg", `rgb(${activeFg.join(", ")})`);
+        tabBar.style.setProperty("--tab-accent", `rgb(${activeFg.join(", ")})`);
       } else {
-        tabBar.style.setProperty("--tab-active-bg", `rgb(${bg.join(", ")})`);
-        tabBar.style.setProperty("--tab-hover-bg", `rgba(${bg.join(", ")}, 0.65)`);
-        tabBar.style.setProperty("--tab-active-fg", `rgb(${fg.join(", ")})`);
-        tabBar.style.setProperty("--tab-accent", `rgb(${fg.join(", ")})`);
+        tabBar.style.setProperty("--tab-active-bg", `rgb(${activeBg.join(", ")})`);
+        tabBar.style.setProperty("--tab-hover-bg", `rgba(${activeBg.join(", ")}, 0.65)`);
+        tabBar.style.setProperty("--tab-active-fg", `rgb(${activeFg.join(", ")})`);
+        tabBar.style.setProperty("--tab-accent", `rgb(${activeFg.join(", ")})`);
       }
+    }
+    if (config.stack_tab_max_width) {
+      tabBar.style.setProperty("--tab-max-width", `${config.stack_tab_max_width}px`);
+    }
+    if (config.stack_tab_font_size) {
+      tabBar.style.setProperty("--tab-font-size", `${config.stack_tab_font_size}px`);
     }
   } catch (e) {
     console.error("stack_bar: failed to load config:", e);
