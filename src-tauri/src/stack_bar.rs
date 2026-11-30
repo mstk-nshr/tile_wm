@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::tiling::TilingMode;
@@ -31,27 +32,38 @@ pub struct StackState {
 }
 
 /// Initialize the pre-created stack_bar window on app startup.
-/// Removes DWM border and marks it as WS_EX_TOOLWINDOW so EnumWindows / Alt+Tab /
-/// win_event ignore it and it appears across virtual desktops as needed.
+/// Keep Tauri/tao's native GWL_STYLE, GWL_EXSTYLE, and DWM sheet-of-glass composition
+/// completely untouched (identical to the "main" taskbar window) so translucent
+/// backgrounds remain transparent even after clicking/activating the window.
+/// Only sets Windows 11's DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE to suppress the 1px border.
 pub fn init_stack_bar(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("stack_bar") {
-        crate::app_bar::remove_window_border(&win);
         if let Ok(hwnd_raw) = win.hwnd() {
             let hwnd = HWND(hwnd_raw.0);
             unsafe {
-                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW.0 as i32));
+                let border_none: u32 = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(34), // DWMWA_BORDER_COLOR
+                    &border_none as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let no_round: u32 = 1; // DWMWCP_DONOTROUND
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(33), // DWMWA_WINDOW_CORNER_PREFERENCE
+                    &no_round as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
             }
         }
     }
 }
 
-/// Position and show the stack_bar window in physical pixels without stealing focus.
+/// Position and show the stack_bar window in physical pixels without stealing focus,
+/// using the exact same SetWindowPos flow as the "main" taskbar window.
 fn position_and_show(win: &tauri::WebviewWindow, bar_rect: (i32, i32, i32, i32)) {
     let (x, y, w, h) = bar_rect;
-    let _ = win.set_size(tauri::PhysicalSize::new(w.max(100), h.max(20)));
-    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-    crate::app_bar::remove_window_border(win);
     let _ = win.show();
 
     if let Ok(hwnd_raw) = win.hwnd() {
@@ -72,8 +84,8 @@ fn position_and_show(win: &tauri::WebviewWindow, bar_rect: (i32, i32, i32, i32))
                 HWND_TOPMOST,
                 x,
                 y,
-                w + border_w,
-                h + border_h,
+                w.max(100) + border_w,
+                h.max(20) + border_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
@@ -138,6 +150,8 @@ pub fn sync_stack_bar_for_desktop(app: &tauri::AppHandle, desktop: i32) {
     match stack_opt {
         Some(st) if st.windows.len() >= 2 => {
             if let Some(win) = app.get_webview_window("stack_bar") {
+                // Hide before re-showing so Windows 11 places the window on the newly active virtual desktop
+                let _ = win.hide();
                 position_and_show(&win, st.bar_rect);
                 let _ = win.emit("stack-updated", &st);
             }

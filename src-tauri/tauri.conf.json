@@ -52,6 +52,7 @@
         "visible": false,
         "focus": false,
         "shadow": false,
+        "dragDropEnabled": false,
         "width": 400,
         "height": 28
       }

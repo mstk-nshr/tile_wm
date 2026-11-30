@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use toml_edit::{Array, ArrayOfTables, Document, Item, Table, Value};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct AppConfig {
     pub path: String,
     #[serde(default)]
@@ -123,7 +124,331 @@ pub fn load_config() -> Config {
 
 pub fn save_config(config: &Config) {
     let path = config_path();
-    if let Ok(content) = toml::to_string_pretty(config) {
-        fs::write(&path, content).ok();
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let updated = render_config_preserving_comments(&existing, config);
+    fs::write(&path, updated).ok();
+}
+
+/// Update an existing TOML string with values from `config` using `toml_edit`,
+/// preserving existing comments, blank lines, key ordering, and formatting.
+pub fn render_config_preserving_comments(existing: &str, config: &Config) -> String {
+    let mut doc = existing
+        .parse::<Document>()
+        .unwrap_or_else(|_| Document::new());
+
+    let root = doc.as_table_mut();
+
+    set_i64(root, "bar_height", config.bar_height as i64);
+    set_i64(root, "split_ratio_x", config.split_ratio_x as i64);
+    set_i64(root, "split_ratio_y", config.split_ratio_y as i64);
+    set_str_array(root, "exclude_titles", &config.exclude_titles);
+    set_str_array(root, "exclude_processes", &config.exclude_processes);
+    set_i64(root, "window_x", config.window_x as i64);
+    set_i64(root, "window_y", config.window_y as i64);
+    set_u8_array(root, "window_bg_rgba", &config.window_bg_rgba);
+    set_u8_array(root, "button_fg_rgb", &config.button_fg_rgb);
+    set_u8_array(root, "button_bg_rgb", &config.button_bg_rgb);
+    set_u8_array(
+        root,
+        "button_highlight_fg_rgb",
+        &config.button_highlight_fg_rgb,
+    );
+    set_u8_array(
+        root,
+        "button_highlight_bg_rgb",
+        &config.button_highlight_bg_rgb,
+    );
+    set_bool(root, "flip_main", config.flip_main);
+    set_i64(root, "min_window_height", config.min_window_height as i64);
+    set_i64(root, "top_spacing", config.top_spacing as i64);
+    set_i64(root, "bottom_spacing", config.bottom_spacing as i64);
+    set_i64(root, "left_spacing", config.left_spacing as i64);
+    set_i64(root, "right_spacing", config.right_spacing as i64);
+    set_i64(root, "inner_spacing", config.inner_spacing as i64);
+    set_bool(root, "stack_enabled", config.stack_enabled);
+    set_i64(root, "stack_bar_height", config.stack_bar_height as i64);
+    set_u8_array(root, "stack_bar_bg_rgba", &config.stack_bar_bg_rgba);
+    set_u8_array(root, "stack_tab_fg_rgb", &config.stack_tab_fg_rgb);
+    set_u8_array(root, "stack_tab_bg_rgb", &config.stack_tab_bg_rgb);
+    set_u8_array(
+        root,
+        "stack_tab_active_fg_rgb",
+        &config.stack_tab_active_fg_rgb,
+    );
+    set_u8_array(
+        root,
+        "stack_tab_active_bg_rgb",
+        &config.stack_tab_active_bg_rgb,
+    );
+    set_i64(
+        root,
+        "stack_tab_max_width",
+        config.stack_tab_max_width as i64,
+    );
+    set_i64(
+        root,
+        "stack_tab_font_size",
+        config.stack_tab_font_size as i64,
+    );
+
+    set_apps(&mut doc, &config.apps);
+
+    doc.to_string()
+}
+
+fn replace_value_preserving_decor(existing: &mut Value, mut new_val: Value) {
+    let decor = existing.decor().clone();
+    *new_val.decor_mut() = decor;
+    *existing = new_val;
+}
+
+fn set_i64(table: &mut Table, key: &str, val: i64) {
+    if let Some(Item::Value(existing)) = table.get_mut(key) {
+        if existing.as_integer() == Some(val) {
+            return;
+        }
+        replace_value_preserving_decor(existing, Value::from(val));
+    } else {
+        table.insert(key, toml_edit::value(val));
+    }
+}
+
+fn set_bool(table: &mut Table, key: &str, val: bool) {
+    if let Some(Item::Value(existing)) = table.get_mut(key) {
+        if existing.as_bool() == Some(val) {
+            return;
+        }
+        replace_value_preserving_decor(existing, Value::from(val));
+    } else {
+        table.insert(key, toml_edit::value(val));
+    }
+}
+
+fn set_u8_array(table: &mut Table, key: &str, vals: &[u8]) {
+    if let Some(Item::Value(existing)) = table.get_mut(key) {
+        if let Some(arr) = existing.as_array() {
+            let matches = arr.len() == vals.len()
+                && arr
+                    .iter()
+                    .zip(vals.iter())
+                    .all(|(v, &expected)| v.as_integer() == Some(expected as i64));
+            if matches {
+                return;
+            }
+        }
+        let mut arr = Array::new();
+        for &v in vals {
+            arr.push(v as i64);
+        }
+        replace_value_preserving_decor(existing, Value::Array(arr));
+    } else {
+        let mut arr = Array::new();
+        for &v in vals {
+            arr.push(v as i64);
+        }
+        table.insert(key, toml_edit::value(arr));
+    }
+}
+
+fn set_str_array(table: &mut Table, key: &str, vals: &[String]) {
+    if let Some(Item::Value(existing)) = table.get_mut(key) {
+        if let Some(arr) = existing.as_array() {
+            let matches = arr.len() == vals.len()
+                && arr
+                    .iter()
+                    .zip(vals.iter())
+                    .all(|(v, expected)| v.as_str() == Some(expected.as_str()));
+            if matches {
+                return;
+            }
+        }
+        let mut arr = Array::new();
+        for s in vals {
+            arr.push(s.as_str());
+        }
+        replace_value_preserving_decor(existing, Value::Array(arr));
+    } else {
+        let mut arr = Array::new();
+        for s in vals {
+            arr.push(s.as_str());
+        }
+        table.insert(key, toml_edit::value(arr));
+    }
+}
+
+fn parse_existing_apps(doc: &Document) -> Option<Vec<AppConfig>> {
+    #[derive(Deserialize)]
+    struct AppsOnly {
+        #[serde(default)]
+        apps: Vec<AppConfig>,
+    }
+    toml::from_str::<AppsOnly>(&doc.to_string())
+        .ok()
+        .map(|a| a.apps)
+}
+
+fn app_to_table(app: &AppConfig) -> Table {
+    let mut t = Table::new();
+    t.insert("path", toml_edit::value(app.path.as_str()));
+    let mut args_arr = Array::new();
+    for a in &app.args {
+        args_arr.push(a.as_str());
+    }
+    t.insert("args", toml_edit::value(args_arr));
+    if let Some(ref wd) = app.work_dir {
+        t.insert("work_dir", toml_edit::value(wd.as_str()));
+    }
+    if !app.children.is_empty() {
+        let mut children_aot = ArrayOfTables::new();
+        for child in &app.children {
+            children_aot.push(app_to_table(child));
+        }
+        t.insert("children", Item::ArrayOfTables(children_aot));
+    }
+    t
+}
+
+fn set_apps(doc: &mut Document, apps: &[AppConfig]) {
+    if let Some(existing_apps) = parse_existing_apps(doc) {
+        if existing_apps == apps {
+            return;
+        }
+    }
+
+    if apps.is_empty() {
+        doc.as_table_mut().insert("apps", toml_edit::value(Array::new()));
+        return;
+    }
+
+    // Preserve any leading comment above the first [[apps]] header
+    let first_prefix = doc
+        .get("apps")
+        .and_then(|item| item.as_array_of_tables())
+        .and_then(|aot| aot.get(0))
+        .and_then(|t| t.decor().prefix().and_then(|p| p.as_str()).map(|s| s.to_string()));
+
+    let mut aot = ArrayOfTables::new();
+    for (idx, app) in apps.iter().enumerate() {
+        let mut t = app_to_table(app);
+        if idx == 0 {
+            if let Some(ref prefix) = first_prefix {
+                t.decor_mut().set_prefix(prefix.clone());
+            }
+        }
+        aot.push(t);
+    }
+    doc.as_table_mut().insert("apps", Item::ArrayOfTables(aot));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_comments_and_inline_comments_on_update() {
+        let input = r#"# Top comment
+bar_height = 36
+window_x = 100 # inline x comment
+window_y = 200
+# flip comment
+flip_main = false # inline flip comment
+
+# ─── Stack Window / Tab-Bar 設定 ───
+# tab-bar の高さ
+stack_bar_height = 28
+stack_bar_bg_rgba = [
+    32,
+    32,
+    32,
+    245,
+]
+
+# Apps section comment
+[[apps]]
+path = 'C:\Windows\explorer.exe'
+args = []
+"#;
+
+        let mut cfg: Config = toml::from_str(input).expect("parse initial");
+        cfg.window_x = 2130;
+        cfg.flip_main = true;
+
+        let out = render_config_preserving_comments(input, &cfg);
+
+        assert!(out.contains("# Top comment"));
+        assert!(out.contains("window_x = 2130 # inline x comment"));
+        assert!(out.contains("# flip comment"));
+        assert!(out.contains("flip_main = true # inline flip comment"));
+        assert!(out.contains("# ─── Stack Window / Tab-Bar 設定 ───"));
+        assert!(out.contains("# tab-bar の高さ"));
+        assert!(out.contains("# Apps section comment"));
+
+        // Verify the resulting TOML parses back identically to cfg
+        let reparsed: Config = toml::from_str(&out).expect("reparse updated");
+        assert_eq!(reparsed.window_x, 2130);
+        assert!(reparsed.flip_main);
+        assert_eq!(reparsed.stack_bar_height, 28);
+        assert_eq!(reparsed.apps.len(), 1);
+        assert_eq!(reparsed.apps[0].path, r"C:\Windows\explorer.exe");
+    }
+
+    #[test]
+    fn new_keys_inserted_before_apps_table() {
+        let input = r#"bar_height = 36
+
+# My apps
+[[apps]]
+path = 'C:\Windows\notepad.exe'
+args = []
+"#;
+
+        let mut cfg: Config = toml::from_str(input).expect("parse initial");
+        cfg.stack_bar_height = 32;
+
+        let out = render_config_preserving_comments(input, &cfg);
+        assert!(out.contains("# My apps"));
+
+        let reparsed: Config = toml::from_str(&out).expect("reparse with new keys");
+        assert_eq!(reparsed.stack_bar_height, 32);
+        assert_eq!(reparsed.apps.len(), 1);
+        assert_eq!(reparsed.apps[0].path, r"C:\Windows\notepad.exe");
+    }
+
+    #[test]
+    fn apps_with_folder_children_round_trip() {
+        let input = "# Header\nbar_height = 36\n";
+        let mut cfg: Config = toml::from_str(input).expect("parse");
+        cfg.apps = vec![
+            AppConfig {
+                path: r"C:\Windows\explorer.exe".into(),
+                args: vec![],
+                work_dir: None,
+                children: vec![],
+            },
+            AppConfig {
+                path: String::new(),
+                args: vec![],
+                work_dir: None,
+                children: vec![
+                    AppConfig {
+                        path: r"C:\a.exe".into(),
+                        args: vec!["--flag".into()],
+                        work_dir: Some(r"C:\".into()),
+                        children: vec![],
+                    },
+                    AppConfig {
+                        path: r"C:\b.exe".into(),
+                        args: vec![],
+                        work_dir: None,
+                        children: vec![],
+                    },
+                ],
+            },
+        ];
+
+        let out = render_config_preserving_comments(input, &cfg);
+        assert!(out.contains("# Header"));
+        let reparsed: Config = toml::from_str(&out).expect("reparse folder apps");
+        assert_eq!(reparsed.apps, cfg.apps);
     }
 }
