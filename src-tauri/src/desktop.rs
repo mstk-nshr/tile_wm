@@ -229,6 +229,7 @@ pub fn listen_desktop_switch(app_handle: tauri::AppHandle, initial_desktop: i32)
             if let Ok(mut desktop) = state.current_desktop.lock() {
                 *desktop = current;
             }
+            crate::stack_bar::sync_stack_bar_for_desktop(&app_handle, current);
             let _ = app_handle.emit("desktop-changed", current);
         }
     }
@@ -965,6 +966,45 @@ pub fn get_all_desktops_apps(
         }
     }
     map
+}
+
+/// Extract a data-URI icon for a single window HWND (UWP PNG, window HICON, or process exe icon).
+pub fn get_hwnd_icon_base64(hwnd_raw: isize) -> Option<String> {
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    if let Some(b64) = get_uwp_icon_base64(hwnd) {
+        return Some(b64);
+    }
+    if let Some(hicon) = get_window_icon(hwnd) {
+        if let Some(b64) = hicon_to_bmp_base64(hicon) {
+            return Some(b64);
+        }
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid > 0 {
+            if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut buf = [0u16; 260];
+                let mut size = buf.len() as u32;
+                let _ = QueryFullProcessImageNameW(
+                    proc,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                );
+                let _ = CloseHandle(proc);
+                let path = String::from_utf16_lossy(&buf[..size as usize]);
+                if !path.is_empty() {
+                    if let Some(hicon) = get_process_icon(&path) {
+                        let b64 = hicon_to_bmp_base64(hicon);
+                        let _ = DestroyIcon(hicon);
+                        return b64;
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(serde::Serialize, Clone)]

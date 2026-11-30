@@ -34,8 +34,12 @@ fn run_poll_loop() {
     let settle_time = Duration::from_millis(600);
 
     // Initial snapshot — don't tile existing windows on startup
-    if let Some(current) = snapshot_hwnds() {
-        known_hwnds = current;
+    if let Some(guard) = APP_HANDLE.get() {
+        let app_handle = guard.lock().unwrap().clone();
+        let state = app_handle.state::<crate::AppState>();
+        if let Some(current) = snapshot_hwnds(&state) {
+            known_hwnds = current;
+        }
     }
 
     loop {
@@ -61,7 +65,7 @@ fn run_poll_loop() {
 
         if mode == tiling::TilingMode::Free {
             // In Float mode, just keep the snapshot up to date
-            if let Some(current) = snapshot_hwnds() {
+            if let Some(current) = snapshot_hwnds(&state) {
                 known_hwnds = current;
             }
             last_change = None;
@@ -69,7 +73,7 @@ fn run_poll_loop() {
         }
 
         // Take current snapshot
-        let current = match snapshot_hwnds() {
+        let current = match snapshot_hwnds(&state) {
             Some(c) => c,
             None => continue,
         };
@@ -99,7 +103,7 @@ fn run_poll_loop() {
         if let Some(changed_at) = last_change {
             if changed_at.elapsed() >= settle_time {
                 println!("[tile_wm] win_event: applying tiling (mode={:?})", mode);
-                commands::apply_tiling_internal(&state);
+                commands::apply_tiling_internal(&app_handle);
                 last_change = None;
             }
         }
@@ -107,15 +111,26 @@ fn run_poll_loop() {
 }
 
 /// Take a snapshot of all HWNDs that are eligible for tiling
-/// (same filtering as apply_tiling_internal).
-fn snapshot_hwnds() -> Option<HashSet<isize>> {
-    // We can't easily read the exclusion config from here without AppState,
-    // but we can approximate by getting all visible windows that aren't cloaked.
-    // The actual filtering happens in apply_tiling_internal anyway.
+/// (exact same filtering as apply_tiling_internal so transient popups /
+/// topmost overlays / excluded windows do not trigger spurious re-tilings).
+fn snapshot_hwnds(state: &crate::AppState) -> Option<HashSet<isize>> {
+    let config = state.config.lock().unwrap().clone();
+    let min_h = config.min_window_height;
+    let exclude_titles = config.effective_exclude_titles();
     let windows = desktop::get_visible_windows();
     let hwnds: HashSet<isize> = windows
         .into_iter()
-        .filter(|w| !w.is_cloaked)
+        .filter(|w| {
+            !w.is_cloaked
+                && !w.is_topmost
+                && !w.process_name.eq_ignore_ascii_case("tile_wm.exe")
+                && !config
+                    .exclude_processes
+                    .iter()
+                    .any(|p| w.process_name.contains(p))
+                && !exclude_titles.iter().any(|t| w.title.contains(t))
+                && (w.rect.3 - w.rect.1) >= min_h
+        })
         .map(|w| w.hwnd)
         .collect();
     Some(hwnds)
@@ -157,22 +172,33 @@ pub fn listen_maximize_events(app_handle: tauri::AppHandle) {
     loop {
         std::thread::sleep(poll_interval);
 
+        let stack_bar_hwnd = app_handle
+            .get_webview_window("stack_bar")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| HWND(h.0));
+
         unsafe {
             let foreground = GetForegroundWindow();
 
             // Skip if invalid (no foreground window / desktop focused)
             if foreground.is_invalid() {
                 // Desktop has focus: check if any window is still maximized/fullscreen
-                if was_lowered && !any_maximized_window_exists(tile_hwnd, menu_hwnd) {
-                    restore_topmost(tile_hwnd, &mut was_lowered, &mut maximized_hwnd);
+                if was_lowered && !any_maximized_window_exists(tile_hwnd, menu_hwnd, stack_bar_hwnd) {
+                    restore_topmost(tile_hwnd, stack_bar_hwnd, &mut was_lowered, &mut maximized_hwnd);
                 }
                 continue;
             }
 
-            // Skip tile_wm own windows (main window or menu)
-            if foreground == tile_hwnd || menu_hwnd == Some(foreground) {
+            // Skip tile_wm own windows (main window, menu, or stack_bar)
+            if foreground == tile_hwnd
+                || menu_hwnd == Some(foreground)
+                || stack_bar_hwnd == Some(foreground)
+            {
                 continue;
             }
+
+            // Keep stack tab-bar active highlight in sync if user switched via Alt+Tab/taskbar
+            crate::stack_bar::notify_foreground_changed(&app_handle, foreground.0 as isize);
 
             let mut placement = WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -186,17 +212,17 @@ pub fn listen_maximize_events(app_handle: tauri::AppHandle) {
             };
 
             if is_max_or_fs {
-                // Foreground window is maximized or fullscreen — lower tile_wm
+                // Foreground window is maximized or fullscreen — lower tile_wm & stack_bar
                 if !was_lowered || maximized_hwnd != Some(foreground) {
                     was_lowered = true;
                     maximized_hwnd = Some(foreground);
-                    lower_tile_wm(tile_hwnd, foreground);
+                    lower_tile_wm(tile_hwnd, stack_bar_hwnd, foreground);
                 }
             } else if was_lowered {
                 // Foreground window is no longer maximized/fullscreen, but another
                 // window might still be — scan all windows before restoring
-                if !any_maximized_window_exists(tile_hwnd, menu_hwnd) {
-                    restore_topmost(tile_hwnd, &mut was_lowered, &mut maximized_hwnd);
+                if !any_maximized_window_exists(tile_hwnd, menu_hwnd, stack_bar_hwnd) {
+                    restore_topmost(tile_hwnd, stack_bar_hwnd, &mut was_lowered, &mut maximized_hwnd);
                 }
             }
         }
@@ -235,7 +261,7 @@ unsafe fn is_window_fullscreen(hwnd: HWND) -> bool {
 
 /// Remove tile_wm's topmost style and place it below the maximized window
 /// in the z-order so the maximized window covers it.
-unsafe fn lower_tile_wm(tile_hwnd: HWND, maximized: HWND) {
+unsafe fn lower_tile_wm(tile_hwnd: HWND, stack_bar_hwnd: Option<HWND>, maximized: HWND) {
     // Step 1: Remove WS_EX_TOPMOST style so the window behaves as a normal window
     let _ = SetWindowPos(
         tile_hwnd,
@@ -256,12 +282,33 @@ unsafe fn lower_tile_wm(tile_hwnd: HWND, maximized: HWND) {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
     );
+    if let Some(sb) = stack_bar_hwnd {
+        let _ = SetWindowPos(
+            sb,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            sb,
+            maximized,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
     println!("[tile_wm] lowered behind maximized window");
 }
 
 /// Restore tile_wm to topmost position.
 unsafe fn restore_topmost(
     tile_hwnd: HWND,
+    stack_bar_hwnd: Option<HWND>,
     was_lowered: &mut bool,
     maximized_hwnd: &mut Option<HWND>,
 ) {
@@ -274,6 +321,19 @@ unsafe fn restore_topmost(
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
     );
+    if let Some(sb) = stack_bar_hwnd {
+        if IsWindowVisible(sb).as_bool() {
+            let _ = SetWindowPos(
+                sb,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
     *was_lowered = false;
     *maximized_hwnd = None;
     println!("[tile_wm] restored to topmost");
@@ -281,11 +341,16 @@ unsafe fn restore_topmost(
 
 /// Scan all visible top-level windows to check if any (other than tile_wm's
 /// own windows) are currently maximized or fullscreen.
-unsafe fn any_maximized_window_exists(tile_hwnd: HWND, menu_hwnd: Option<HWND>) -> bool {
+unsafe fn any_maximized_window_exists(
+    tile_hwnd: HWND,
+    menu_hwnd: Option<HWND>,
+    stack_bar_hwnd: Option<HWND>,
+) -> bool {
     struct Ctx {
         found: bool,
         tile_hwnd: HWND,
         menu_hwnd: Option<HWND>,
+        stack_bar_hwnd: Option<HWND>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -297,6 +362,11 @@ unsafe fn any_maximized_window_exists(tile_hwnd: HWND, menu_hwnd: Option<HWND>) 
         }
         if let Some(menu) = ctx.menu_hwnd {
             if hwnd == menu {
+                return TRUE;
+            }
+        }
+        if let Some(sb) = ctx.stack_bar_hwnd {
+            if hwnd == sb {
                 return TRUE;
             }
         }
@@ -346,6 +416,7 @@ unsafe fn any_maximized_window_exists(tile_hwnd: HWND, menu_hwnd: Option<HWND>) 
         found: false,
         tile_hwnd,
         menu_hwnd,
+        stack_bar_hwnd,
     };
 
     let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));

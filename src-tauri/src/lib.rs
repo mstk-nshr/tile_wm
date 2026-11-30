@@ -4,6 +4,7 @@ mod config;
 mod desktop;
 mod folder_popup;
 mod hotkey;
+mod stack_bar;
 pub mod tiling;
 mod win_event;
 
@@ -25,6 +26,8 @@ pub struct AppState {
     /// A monitor thread compares this against its birth generation
     /// to detect stale threads and exit.
     pub menu_generation: Mutex<u64>,
+    /// Per-desktop stacked window state for the main-window tab-bar.
+    pub stack_states: Mutex<HashMap<i32, stack_bar::StackState>>,
 }
 
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0, WAIT_ABANDONED};
@@ -100,6 +103,7 @@ pub fn run() {
             snap_states: Mutex::new(HashMap::new()),
             menu_shown: Mutex::new(false),
             menu_generation: Mutex::new(0),
+            stack_states: Mutex::new(HashMap::new()),
         })
         .setup(move |app| {
             let window = app.get_webview_window("main").unwrap();
@@ -111,6 +115,9 @@ pub fn run() {
                 config.window_x,
                 config.window_y,
             )?;
+
+            // Configure pre-created stack_bar window (borderless + WS_EX_TOOLWINDOW)
+            stack_bar::init_stack_bar(app.handle());
 
             // Start desktop listener thread
             let app_handle = app.handle().clone();
@@ -174,6 +181,9 @@ pub fn run() {
             commands::get_desktop_thumbnail,
             commands::launch_app,
             commands::get_app_icon,
+            stack_bar::get_stack_state,
+            stack_bar::select_stack_window,
+            stack_bar::close_stack_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

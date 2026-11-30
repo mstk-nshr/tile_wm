@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/nicegram/nicegram-backend/main/capability-schema.json",
   "identifier": "default",
   "description": "Default capability set",
-  "windows": ["main"],
+  "windows": ["main", "stack_bar"],
   "permissions": [
     "core:default",
     "opener:default"

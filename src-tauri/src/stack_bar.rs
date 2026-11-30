@@ -1,0 +1,254 @@
+//! Floating tab-bar window positioned at the top edge of the main tiled window
+//! when leftover windows are stacked underneath it.
+
+use serde::{Deserialize, Serialize};
+use tauri::{Emitter, Manager, State};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::tiling::TilingMode;
+use crate::AppState;
+
+/// Logical height (px) of the stack tab-bar.
+pub const TAB_BAR_HEIGHT: i32 = 28;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackWindowItem {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+    pub icon_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackState {
+    pub desktop: i32,
+    /// Physical pixels (x, y, width, height) of the tab-bar window.
+    pub bar_rect: (i32, i32, i32, i32),
+    /// Physical pixels (x, y, width, height) of the main-window & stacked windows below the tab-bar.
+    pub main_rect: (i32, i32, i32, i32),
+    /// All windows in the main stack (active main-window + leftover stacked windows).
+    pub windows: Vec<StackWindowItem>,
+    /// Currently active (topmost in the stack) window HWND.
+    pub active_hwnd: isize,
+}
+
+/// Initialize the pre-created stack_bar window on app startup.
+/// Removes DWM border and marks it as WS_EX_TOOLWINDOW so EnumWindows / Alt+Tab /
+/// win_event ignore it and it appears across virtual desktops as needed.
+pub fn init_stack_bar(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("stack_bar") {
+        crate::app_bar::remove_window_border(&win);
+        if let Ok(hwnd_raw) = win.hwnd() {
+            let hwnd = HWND(hwnd_raw.0);
+            unsafe {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW.0 as i32));
+            }
+        }
+    }
+}
+
+/// Position and show the stack_bar window in physical pixels without stealing focus.
+fn position_and_show(win: &tauri::WebviewWindow, bar_rect: (i32, i32, i32, i32)) {
+    let (x, y, w, h) = bar_rect;
+    let _ = win.set_size(tauri::PhysicalSize::new(w.max(100), h.max(20)));
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    crate::app_bar::remove_window_border(win);
+    let _ = win.show();
+
+    if let Ok(hwnd_raw) = win.hwnd() {
+        let hwnd = HWND(hwnd_raw.0);
+        unsafe {
+            let mut rect_window = RECT::default();
+            let mut rect_client = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect_window);
+            let _ = GetClientRect(hwnd, &mut rect_client);
+
+            let border_w =
+                (rect_window.right - rect_window.left) - (rect_client.right - rect_client.left);
+            let border_h =
+                (rect_window.bottom - rect_window.top) - (rect_client.bottom - rect_client.top);
+
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w + border_w,
+                h + border_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+/// Update (show/reposition/emit) or clear/hide the stack tab-bar for the given desktop.
+pub fn update_stack_bar(
+    app: &tauri::AppHandle,
+    desktop: i32,
+    stack_state: Option<StackState>,
+) {
+    let state = app.state::<AppState>();
+
+    match stack_state {
+        Some(st) if st.windows.len() >= 2 => {
+            let bar_rect = st.bar_rect;
+            {
+                let mut stacks = state.stack_states.lock().unwrap();
+                stacks.insert(desktop, st.clone());
+            }
+
+            if let Some(win) = app.get_webview_window("stack_bar") {
+                position_and_show(&win, bar_rect);
+                let _ = win.emit("stack-updated", &st);
+            }
+        }
+        _ => {
+            {
+                let mut stacks = state.stack_states.lock().unwrap();
+                stacks.remove(&desktop);
+            }
+            hide_stack_bar(app);
+        }
+    }
+}
+
+/// Hide the stack tab-bar window if it exists.
+pub fn hide_stack_bar(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("stack_bar") {
+        let _ = win.hide();
+    }
+}
+
+/// Synchronize the stack tab-bar visibility and contents when switching virtual desktops.
+pub fn sync_stack_bar_for_desktop(app: &tauri::AppHandle, desktop: i32) {
+    let state = app.state::<AppState>();
+    let mode = state
+        .tiling_modes
+        .lock()
+        .unwrap()
+        .get(&desktop)
+        .copied()
+        .unwrap_or(TilingMode::Free);
+
+    if mode == TilingMode::Free {
+        hide_stack_bar(app);
+        return;
+    }
+
+    let stack_opt = state.stack_states.lock().unwrap().get(&desktop).cloned();
+    match stack_opt {
+        Some(st) if st.windows.len() >= 2 => {
+            if let Some(win) = app.get_webview_window("stack_bar") {
+                position_and_show(&win, st.bar_rect);
+                let _ = win.emit("stack-updated", &st);
+            }
+        }
+        _ => {
+            hide_stack_bar(app);
+        }
+    }
+}
+
+/// Notify the tab-bar when another stacked window becomes foreground (e.g. via Alt+Tab or taskbar).
+pub fn notify_foreground_changed(app: &tauri::AppHandle, fg_hwnd: isize) {
+    let state = app.state::<AppState>();
+    let desktop = *state.current_desktop.lock().unwrap();
+
+    let updated = {
+        let mut stacks = state.stack_states.lock().unwrap();
+        if let Some(st) = stacks.get_mut(&desktop) {
+            if st.active_hwnd != fg_hwnd && st.windows.iter().any(|w| w.hwnd == fg_hwnd) {
+                st.active_hwnd = fg_hwnd;
+                Some(st.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(st) = updated {
+        if let Some(win) = app.get_webview_window("stack_bar") {
+            let _ = win.emit("stack-updated", &st);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_stack_state(state: State<AppState>) -> Option<StackState> {
+    let desktop = *state.current_desktop.lock().unwrap();
+    state.stack_states.lock().unwrap().get(&desktop).cloned()
+}
+
+#[tauri::command]
+pub fn select_stack_window(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    hwnd: isize,
+) -> Result<(), String> {
+    let target = HWND(hwnd as *mut std::ffi::c_void);
+    let is_valid = unsafe { IsWindow(target).as_bool() };
+    if !is_valid {
+        // Window was closed; re-tile to clean up stack
+        crate::commands::apply_tiling_internal(&app);
+        return Ok(());
+    }
+
+    let desktop = *state.current_desktop.lock().unwrap();
+    let updated_state = {
+        let mut stacks = state.stack_states.lock().unwrap();
+        let st = match stacks.get_mut(&desktop) {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        st.active_hwnd = hwnd;
+        st.clone()
+    };
+
+    let (mx, my, mw, mh) = updated_state.main_rect;
+
+    unsafe {
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+        // Bring the selected window to the top of the main-window stack
+        let _ = SetWindowPos(target, HWND_TOP, mx, my, mw, mh, SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(target);
+
+        // Keep other stacked windows tucked right behind the newly selected window
+        for item in &updated_state.windows {
+            if item.hwnd == hwnd {
+                continue;
+            }
+            let other = HWND(item.hwnd as *mut std::ffi::c_void);
+            if IsWindow(other).as_bool() && !IsIconic(other).as_bool() {
+                let _ = SetWindowPos(
+                    other,
+                    target,
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+
+    if let Some(win) = app.get_webview_window("stack_bar") {
+        let _ = win.emit("stack-updated", &updated_state);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn close_stack_window(hwnd: isize) {
+    unsafe {
+        let win_hwnd = HWND(hwnd as *mut std::ffi::c_void);
+        let _ = PostMessageW(win_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}

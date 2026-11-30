@@ -15,6 +15,7 @@ export default defineConfig({
         main: "index.html",
         menu: "menu.html",
         folder: "folder.html",
+        stack_bar: "stack_bar.html",
       },
     },
   },

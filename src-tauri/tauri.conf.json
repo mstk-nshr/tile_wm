@@ -38,6 +38,22 @@
         "shadow": false,
         "width": 200,
         "height": 320
+      },
+      {
+        "title": "tile_wm stack_bar",
+        "label": "stack_bar",
+        "url": "stack_bar.html",
+        "fullscreen": false,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false,
+        "shadow": false,
+        "width": 400,
+        "height": 28
       }
     ],
     "security": {

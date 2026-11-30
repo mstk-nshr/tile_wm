@@ -731,6 +731,8 @@ fn fire_move(direction: i32, target_hwnd: HWND) {
                 // UI は 1-based なので +1
                 let new_val = target_index as i32 + 1;
                 *c = new_val;
+                drop(c);
+                crate::stack_bar::sync_stack_bar_for_desktop(&handle, new_val);
                 println!("[tile_wm] desktop-changed: {}", new_val);
                 let _ = handle.emit("desktop-changed", new_val);
             }

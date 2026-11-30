@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -94,6 +94,10 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
         config::save_config(&config);
     }
 
+    if let Some(sb) = app.get_webview_window("stack_bar") {
+        let _ = sb.emit("config-updated", ());
+    }
+
     // Resize main window when bar_height changes
     if new_config.bar_height != old_bar_height {
         if let Some(window) = app.get_webview_window("main") {
@@ -163,7 +167,7 @@ pub fn get_current_desktop(state: State<AppState>) -> i32 {
 }
 
 #[tauri::command]
-pub fn switch_desktop(number: i32, state: State<AppState>) -> bool {
+pub fn switch_desktop(number: i32, state: State<AppState>, app: tauri::AppHandle) -> bool {
     let current = *state.current_desktop.lock().unwrap();
     let diff = (number - current).abs();
     if diff == 0 {
@@ -193,6 +197,7 @@ pub fn switch_desktop(number: i32, state: State<AppState>) -> bool {
     }
 
     *state.current_desktop.lock().unwrap() = number;
+    crate::stack_bar::sync_stack_bar_for_desktop(&app, number);
     true
 }
 
@@ -210,13 +215,18 @@ pub fn get_tiling_mode(state: State<AppState>) -> String {
 }
 
 #[tauri::command]
-pub fn set_tiling_mode(state: State<AppState>, mode: String) {
+pub fn set_tiling_mode(state: State<AppState>, app: tauri::AppHandle, mode: String) {
     let new_mode: tiling::TilingMode =
         serde_json::from_str(&mode).unwrap_or(tiling::TilingMode::Free);
     let desktop = *state.current_desktop.lock().unwrap();
     state.tiling_modes.lock().unwrap().insert(desktop, new_mode);
-    // Reset cycle when mode changes
+    // Reset cycle and active stack selection when mode changes
     state.tiling_cycles.lock().unwrap().insert(desktop, 0);
+    if new_mode == tiling::TilingMode::Free {
+        crate::stack_bar::update_stack_bar(&app, desktop, None);
+    } else {
+        state.stack_states.lock().unwrap().remove(&desktop);
+    }
 }
 
 /// Cycle the window-to-tile assignment so the main region gets a different window.
@@ -227,10 +237,13 @@ pub fn cycle_tiling_layout(state: State<AppState>) {
     let mut cycles = state.tiling_cycles.lock().unwrap();
     let cycle = cycles.entry(desktop).or_insert(0);
     *cycle += 1;
+    // Clear previous active stack selection so cycling rotates a new window to the top
+    state.stack_states.lock().unwrap().remove(&desktop);
 }
 
 /// Core tiling logic callable from both the command and background threads.
-pub fn apply_tiling_internal(state: &AppState) -> bool {
+pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
+    let state = app.state::<AppState>();
     let desktop = *state.current_desktop.lock().unwrap();
     let mode = state
         .tiling_modes
@@ -240,9 +253,10 @@ pub fn apply_tiling_internal(state: &AppState) -> bool {
         .copied()
         .unwrap_or(tiling::TilingMode::Free);
     if mode == tiling::TilingMode::Free {
+        crate::stack_bar::update_stack_bar(app, desktop, None);
         return false;
     }
-    let config = state.config.lock().unwrap();
+    let config = state.config.lock().unwrap().clone();
 
     // Get visible windows on current desktop
     let windows = desktop::get_visible_windows();
@@ -268,6 +282,7 @@ pub fn apply_tiling_internal(state: &AppState) -> bool {
     filtered.sort_by_key(|w| w.hwnd);
 
     if filtered.is_empty() {
+        crate::stack_bar::update_stack_bar(app, desktop, None);
         return false;
     }
 
@@ -302,49 +317,180 @@ pub fn apply_tiling_internal(state: &AppState) -> bool {
         .copied()
         .unwrap_or(0);
     let n = tiles.len().min(filtered.len());
+    let has_stack = filtered.len() > tiles.len() && !tiles.is_empty();
 
-    for (i, tile) in tiles.iter().enumerate().take(n) {
-        let src_idx = (i + cycle as usize) % filtered.len();
-        let window_info = filtered[src_idx];
+    if has_stack {
+        let scale = app
+            .get_webview_window("main")
+            .and_then(|w| w.scale_factor().ok())
+            .unwrap_or(1.0);
+        let tab_bar_h = (crate::stack_bar::TAB_BAR_HEIGHT as f64 * scale).round() as i32;
 
-        unsafe {
-            let hwnd: HWND = std::mem::transmute(window_info.hwnd);
+        let main_tile = &tiles[0];
+        let bar_rect = (main_tile.x, main_tile.y, main_tile.width, tab_bar_h);
+        let main_rect = (
+            main_tile.x,
+            main_tile.y + tab_bar_h,
+            main_tile.width,
+            (main_tile.height - tab_bar_h).max(100),
+        );
 
-            if window_info.is_minimized {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+        // 1. Position sub-tiled windows (tiles[1..n])
+        for (i, tile) in tiles.iter().enumerate().take(n).skip(1) {
+            let src_idx = (i + cycle as usize) % filtered.len();
+            let window_info = filtered[src_idx];
+            unsafe {
+                let hwnd: HWND = std::mem::transmute(window_info.hwnd);
+                if window_info.is_minimized {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    tile.x,
+                    tile.y,
+                    tile.width,
+                    tile.height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             }
+        }
 
+        // 2. Collect all windows belonging to the main stack (tiles[0] + leftovers)
+        let main_idx = cycle as usize % filtered.len();
+        let main_info = filtered[main_idx];
+
+        let mut stack_windows_info = Vec::with_capacity(1 + (filtered.len() - n));
+        stack_windows_info.push(main_info);
+        for i in n..filtered.len() {
+            let src_idx = (i + cycle as usize) % filtered.len();
+            stack_windows_info.push(filtered[src_idx]);
+        }
+
+        // Preserve the user's selected active stacked window if it is still in the stack
+        let prev_active = state
+            .stack_states
+            .lock()
+            .unwrap()
+            .get(&desktop)
+            .map(|s| s.active_hwnd);
+        let active_info = prev_active
+            .and_then(|prev| stack_windows_info.iter().copied().find(|w| w.hwnd == prev))
+            .unwrap_or(main_info);
+
+        let active_hwnd: HWND = unsafe { std::mem::transmute(active_info.hwnd) };
+        unsafe {
+            if active_info.is_minimized {
+                let _ = ShowWindow(active_hwnd, SW_RESTORE);
+            }
             let _ = SetWindowPos(
-                hwnd,
+                active_hwnd,
                 HWND_TOP,
-                tile.x,
-                tile.y,
-                tile.width,
-                tile.height,
+                main_rect.0,
+                main_rect.1,
+                main_rect.2,
+                main_rect.3,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
-    }
 
-    // Move focus to the main (first tiled) window so the user can immediately
-    // interact with it, instead of keeping tile_wm as the active window.
-    // Skip if the menu is currently shown to avoid stealing focus and
-    // triggering the menu's focus-loss close logic.
-    let menu_shown = *state.menu_shown.lock().unwrap();
-    if n > 0 && !menu_shown {
-        let main_idx = cycle as usize % filtered.len();
-        unsafe {
-            let main_hwnd: HWND = std::mem::transmute(filtered[main_idx].hwnd);
-            let _ = SetForegroundWindow(main_hwnd);
+        // 3. Position remaining stacked windows directly behind the active stack window
+        let mut prev_hwnd = active_hwnd;
+        for window_info in &stack_windows_info {
+            if window_info.hwnd == active_info.hwnd {
+                continue;
+            }
+            let hwnd: HWND = unsafe { std::mem::transmute(window_info.hwnd) };
+            unsafe {
+                if window_info.is_minimized {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    prev_hwnd,
+                    main_rect.0,
+                    main_rect.1,
+                    main_rect.2,
+                    main_rect.3,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            prev_hwnd = hwnd;
         }
+
+        let stack_items: Vec<crate::stack_bar::StackWindowItem> = stack_windows_info
+            .iter()
+            .map(|w| crate::stack_bar::StackWindowItem {
+                hwnd: w.hwnd,
+                title: w.title.clone(),
+                process_name: w.process_name.clone(),
+                icon_base64: desktop::get_hwnd_icon_base64(w.hwnd),
+            })
+            .collect();
+
+        // 4. Show and update the stack tab-bar above main-window
+        let stack_state = crate::stack_bar::StackState {
+            desktop,
+            bar_rect,
+            main_rect,
+            windows: stack_items,
+            active_hwnd: active_info.hwnd,
+        };
+        crate::stack_bar::update_stack_bar(app, desktop, Some(stack_state));
+
+        // 5. Focus active main-window unless menu is open
+        let menu_shown = *state.menu_shown.lock().unwrap();
+        if !menu_shown {
+            unsafe {
+                let _ = SetForegroundWindow(active_hwnd);
+            }
+        }
+    } else {
+        for (i, tile) in tiles.iter().enumerate().take(n) {
+            let src_idx = (i + cycle as usize) % filtered.len();
+            let window_info = filtered[src_idx];
+
+            unsafe {
+                let hwnd: HWND = std::mem::transmute(window_info.hwnd);
+
+                if window_info.is_minimized {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    tile.x,
+                    tile.y,
+                    tile.width,
+                    tile.height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+
+        // Move focus to the main (first tiled) window so the user can immediately
+        // interact with it, instead of keeping tile_wm as the active window.
+        // Skip if the menu is currently shown to avoid stealing focus and
+        // triggering the menu's focus-loss close logic.
+        let menu_shown = *state.menu_shown.lock().unwrap();
+        if n > 0 && !menu_shown {
+            let main_idx = cycle as usize % filtered.len();
+            unsafe {
+                let main_hwnd: HWND = std::mem::transmute(filtered[main_idx].hwnd);
+                let _ = SetForegroundWindow(main_hwnd);
+            }
+        }
+
+        crate::stack_bar::update_stack_bar(app, desktop, None);
     }
 
     true
 }
 
 #[tauri::command]
-pub fn apply_tiling(state: State<AppState>) -> bool {
-    apply_tiling_internal(&state)
+pub async fn apply_tiling(app: tauri::AppHandle) -> bool {
+    apply_tiling_internal(&app)
 }
 
 #[tauri::command]
