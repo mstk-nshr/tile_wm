@@ -14,7 +14,7 @@ Built with [Tauri v2](https://v2.tauri.app/) (Rust + Web frontend), it is lightw
 - [Main Features](#main-features)
   - [🖥️ Virtual Desktop Management](#️-virtual-desktop-management)
   - [📐 Window Tiling](#-window-tiling)
-  - [🔄 Layout Cycle / Flip](#-layout-cycle--flip)
+  - [🔄 Layout Cycle / Customization](#-layout-cycle--customization)
   - [📌 Float Mode](#-float-mode)
   - [🎯 Window Drag & Drop (Moving Between Virtual Desktops)](#-window-drag-drop-moving-between-virtual-desktops)
   - [⌨️ Hotkeys](#️-hotkeys)
@@ -46,21 +46,37 @@ Built with [Tauri v2](https://v2.tauri.app/) (Rust + Web frontend), it is lightw
 
 Automatically arranges windows on the active virtual desktop according to the selected layout.
 
-| Mode | Icon | Layout |
-|------|------|--------|
-| **Float** | ![float](public/icons/float.png) | No tiling (free placement) |
-| **2Win** | ![2Win](public/icons/2Win.png) | Left/right split (left main + right) ↔ (right main + left) |
-| **3Win** | ![3Win](public/icons/3Win.png) | Left main + right upper + right lower ↕ Right main + left upper + left lower |
-| **4Win** | ![4Win](public/icons/4Win.png) | 2×2 grid (main area position can be switched) |
+The taskbar provides a **Float** button (<img src="public/icons/float.png" width="20" alt="float"/> no tiling / free placement) and **3 customizable tiling buttons** (defaults: `lr_left`, `lr_split_r_main_l`, `grid4_tl`).
 
-- Sub-windows are automatically arranged relative to the main window
+Right-clicking any of the 3 tiling buttons opens a **4×4 layout picker popup** where you can choose from **16 preset layouts**. Selecting a candidate immediately updates the button icon and its tiling behavior, and persists the assignment to `config.toml` (`tile_layouts`).
+
+| Icon | Layout ID | Layout (Main Window Position) |
+|------|-----------|-------------------------------|
+| <img src="public/icons/layout_tb_top.png" width="24" alt="tb_top"/> | `tb_top` | Top/bottom 2-split (top main) |
+| <img src="public/icons/layout_tb_bottom.png" width="24" alt="tb_bottom"/> | `tb_bottom` | Top/bottom 2-split (bottom main) |
+| <img src="public/icons/layout_lr_left.png" width="24" alt="lr_left"/> | `lr_left` | Left/right 2-split (left main) |
+| <img src="public/icons/layout_lr_right.png" width="24" alt="lr_right"/> | `lr_right` | Left/right 2-split (right main) |
+| <img src="public/icons/layout_lr_split_l_main_r.png" width="24" alt="lr_split_l_main_r"/> | `lr_split_l_main_r` | Left/right 2-split, left split top/bottom (right main) |
+| <img src="public/icons/layout_lr_split_r_main_l.png" width="24" alt="lr_split_r_main_l"/> | `lr_split_r_main_l` | Left/right 2-split, right split top/bottom (left main) |
+| <img src="public/icons/layout_tb_split_t_main_b.png" width="24" alt="tb_split_t_main_b"/> | `tb_split_t_main_b` | Top/bottom 2-split, top split left/right (bottom main) |
+| <img src="public/icons/layout_tb_split_b_main_t.png" width="24" alt="tb_split_b_main_t"/> | `tb_split_b_main_t` | Top/bottom 2-split, bottom split left/right (top main) |
+| <img src="public/icons/layout_grid4_tl.png" width="24" alt="grid4_tl"/> | `grid4_tl` | 2×2 grid (top-left main) |
+| <img src="public/icons/layout_grid4_tr.png" width="24" alt="grid4_tr"/> | `grid4_tr` | 2×2 grid (top-right main) |
+| <img src="public/icons/layout_col3_split_r.png" width="24" alt="col3_split_r"/> | `col3_split_r` | 3 columns, right split top/bottom (center main) |
+| <img src="public/icons/layout_col3_split_c.png" width="24" alt="col3_split_c"/> | `col3_split_c` | 3 columns, center split top/bottom (center-top main) |
+| <img src="public/icons/layout_col3_split_l.png" width="24" alt="col3_split_l"/> | `col3_split_l` | 3 columns, left split top/bottom (center main) |
+| <img src="public/icons/layout_col3_split_cr.png" width="24" alt="col3_split_cr"/> | `col3_split_cr` | 3 columns, center & right split top/bottom (center-top main) |
+| <img src="public/icons/layout_col3_split_cl.png" width="24" alt="col3_split_cl"/> | `col3_split_cl` | 3 columns, center & left split top/bottom (center-top main) |
+| <img src="public/icons/layout_col3_split_lr.png" width="24" alt="col3_split_lr"/> | `col3_split_lr` | 3 columns, left & right split top/bottom (center main) |
+
+- Sub-windows are automatically arranged relative to the main window (in 3-column layouts, `split_ratio_x` sets the center column width and the left/right columns split the remainder equally)
 - Automatically detects window increases/decreases and re-applies tiling (with debounce processing)
 - Possible to set window titles and process names to exclude from tiling
 
-### 🔄 Layout Cycle / Flip
+### 🔄 Layout Cycle / Customization
 
-- **Cycle**: Clicking the same tiling mode button again swaps the main area position left/right or up/down (e.g., left main → right main)
-- **Flip**: Holding `Ctrl` while clicking a 2Win/3Win/4Win button toggles the `flip_main` setting, flipping the main area orientation for all desktops
+- **Cycle**: Clicking the currently active tiling button again rotates windows across slots so the next window moves into the main area
+- **Customize Button**: Right-clicking any of the 3 tiling buttons lets you pick any of the 16 layouts; if the button is currently active, the new layout is applied immediately to the current desktop
 
 ### 📌 Float Mode
 
@@ -182,7 +198,8 @@ It can also be opened directly via the menu's **📝 Edit config.toml**.
 | `button_bg_rgb` | integer array | `[32, 32, 32]` | Button background color (RGB) |
 | `button_highlight_fg_rgb` | integer array | `[255, 255, 255]` | Button hover text color (RGB) |
 | `button_highlight_bg_rgb` | integer array | `[255, 255, 255]` | Button hover background color (RGB) |
-| `flip_main` | boolean | `false` | Flip main area orientation when tiling |
+| `flip_main` | boolean | `false` | Flip left/right orientation for `Win + Arrow` snapping |
+| `tile_layouts` | string array | `["lr_left", "lr_split_r_main_l", "grid4_tl"]` | Layout IDs assigned to the 3 customizable tiling buttons (see layout table above) |
 | `min_window_height` | integer | `220` | Minimum window height for tiling (pixels) |
 | `top_spacing` | integer | `40` | Top screen margin (taskbar height) |
 | `bottom_spacing` | integer | `10` | Bottom screen margin |
@@ -208,6 +225,7 @@ button_bg_rgb = [48, 48, 48]
 button_highlight_fg_rgb = [255, 255, 255]
 button_highlight_bg_rgb = [64, 120, 242]
 flip_main = false
+tile_layouts = ["lr_left", "lr_split_r_main_l", "grid4_tl"]
 min_window_height = 220
 top_spacing = 40
 bottom_spacing = 10
@@ -232,6 +250,7 @@ args = []
 tile_wm/
 ├── index.html                  # Main window (taskbar) HTML
 ├── menu.html                   # Popup menu HTML
+├── layout_picker.html          # Right-click layout picker popup HTML
 ├── package.json                # Frontend dependencies
 ├── vite.config.ts              # Vite build configuration
 ├── specification.md            # Design specification
@@ -239,11 +258,12 @@ tile_wm/
 ├── public/
 │   └── icons/                  # Tiling mode icons
 │       ├── float.png
-│       ├── 2Win.png / 2Win-R.png
-│       ├── 3Win.png / 3Win-R.png
-│       └── 4Win.png / 4Win-R.png
+│       └── layout_*.png        # 16 preset layout icons
 ├── src/                        # Frontend (JavaScript / CSS)
 │   ├── main.js                 # Main window logic
+│   ├── layouts.js              # 16 layout definitions & metadata
+│   ├── layout_picker.js        # Right-click layout picker logic
+│   ├── layout_picker.css       # Right-click layout picker styles
 │   ├── menu.js                 # Popup menu logic
 │   ├── styles.css              # Taskbar styles
 │   └── menu.css                # Menu styles
@@ -257,8 +277,9 @@ tile_wm/
         ├── config.rs           # Configuration file read/write
         ├── app_bar.rs          # Windows AppBar registration & window placement
         ├── desktop.rs          # Virtual desktop management (registry / COM / winvd)
-        ├── tiling.rs           # Tiling layout calculation engine
+        ├── tiling.rs           # Tiling layout calculation engine (16 layouts)
         ├── commands.rs         # Tauri IPC commands (frontend ↔ backend)
+        ├── layout_picker.rs    # Right-click layout picker popup window
         ├── folder_popup.rs     # apps-bar folder hover popup window
         ├── hotkey.rs           # Global hotkeys (WH_KEYBOARD_LL)
         └── win_event.rs        # Window increase/decrease detection & automatic tiling
