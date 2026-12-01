@@ -9,6 +9,7 @@ pub mod tiling;
 mod win_event;
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use tauri::Manager;
 
@@ -16,7 +17,10 @@ pub struct AppState {
     pub config: Mutex<config::Config>,
     pub current_desktop: Mutex<i32>,
     pub tiling_modes: Mutex<HashMap<i32, tiling::TilingMode>>,
-    pub tiling_cycles: Mutex<HashMap<i32, i32>>,
+    /// Per-desktop ordered list of tiled window HWNDs (index 0 = main, 1..n = sub, n.. = stacked).
+    pub window_orders: Mutex<HashMap<i32, Vec<isize>>>,
+    /// True while the user is actively dragging a window's titlebar.
+    pub is_dragging: AtomicBool,
     pub float_window_pos: Mutex<(i32, i32)>,
     pub desktop_thumbnails: Mutex<HashMap<i32, desktop::ThumbnailData>>,
     pub snap_states: Mutex<HashMap<isize, hotkey::SnapState>>,
@@ -97,7 +101,8 @@ pub fn run() {
             config: Mutex::new(config.clone()),
             current_desktop: Mutex::new(initial_desktop),
             tiling_modes: Mutex::new(HashMap::new()),
-            tiling_cycles: Mutex::new(HashMap::new()),
+            window_orders: Mutex::new(HashMap::new()),
+            is_dragging: AtomicBool::new(false),
             float_window_pos: Mutex::new(float_pos),
             desktop_thumbnails: Mutex::new(HashMap::new()),
             snap_states: Mutex::new(HashMap::new()),
@@ -141,6 +146,12 @@ pub fn run() {
             let app_handle_max = app.handle().clone();
             std::thread::spawn(move || {
                 win_event::listen_maximize_events(app_handle_max);
+            });
+
+            // Start titlebar drag-and-drop swap monitor (active in non-float tiling modes)
+            let app_handle_drag = app.handle().clone();
+            std::thread::spawn(move || {
+                win_event::listen_drag_swap_events(app_handle_drag);
             });
 
             Ok(())

@@ -247,13 +247,83 @@ pub fn set_tiling_mode(state: State<AppState>, app: tauri::AppHandle, mode: Stri
         serde_json::from_str(&mode).unwrap_or(tiling::TilingMode::Free);
     let desktop = *state.current_desktop.lock().unwrap();
     state.tiling_modes.lock().unwrap().insert(desktop, new_mode);
-    // Reset cycle and active stack selection when mode changes
-    state.tiling_cycles.lock().unwrap().insert(desktop, 0);
     if new_mode == tiling::TilingMode::Free {
+        state.window_orders.lock().unwrap().remove(&desktop);
         crate::stack_bar::update_stack_bar(&app, desktop, None);
     } else {
         state.stack_states.lock().unwrap().remove(&desktop);
     }
+}
+
+/// Returns true if a window should be managed by the tiler.
+pub fn is_tileable_window(
+    w: &desktop::WindowInfo,
+    config: &config::Config,
+    exclude_titles: &[String],
+) -> bool {
+    !w.is_cloaked
+        && !w.is_topmost
+        && !w.process_name.eq_ignore_ascii_case("tile_wm.exe")
+        && !config
+            .exclude_processes
+            .iter()
+            .any(|p| w.process_name.contains(p))
+        && !exclude_titles.iter().any(|t| w.title.contains(t))
+        && (w.rect.3 - w.rect.1) >= config.min_window_height
+}
+
+/// Synchronize a persisted per-desktop window order against the currently visible tileable HWNDs.
+/// - Removed/closed windows are pruned while preserving the relative order of remaining windows.
+/// - Newly appeared windows are appended in ascending HWND order.
+pub fn sync_window_order(order: &mut Vec<isize>, visible_hwnds: &[isize]) {
+    let visible_set: std::collections::HashSet<isize> = visible_hwnds.iter().copied().collect();
+    order.retain(|h| visible_set.contains(h));
+
+    let existing_set: std::collections::HashSet<isize> = order.iter().copied().collect();
+    let mut added: Vec<isize> = visible_hwnds
+        .iter()
+        .copied()
+        .filter(|h| !existing_set.contains(h))
+        .collect();
+    added.sort_unstable();
+    order.extend(added);
+}
+
+/// Swap two windows in `order` and return `Some(active_stack_override)` if the swap succeeded.
+/// When a regular window and a stacked window swap places, `active_stack_override` is set to the
+/// window that moved into the stack so it is brought to the front of the stack immediately.
+pub fn compute_swap_plan(
+    order: &mut Vec<isize>,
+    source_hwnd: isize,
+    target_hwnd: isize,
+    tile_count: usize,
+    stack_enabled: bool,
+) -> Option<Option<isize>> {
+    if source_hwnd == target_hwnd {
+        return None;
+    }
+    let idx_src = order.iter().position(|&h| h == source_hwnd)?;
+    let idx_dst = order.iter().position(|&h| h == target_hwnd)?;
+    order.swap(idx_src, idx_dst);
+
+    let has_stack = stack_enabled && order.len() > tile_count && tile_count > 0;
+    let active_stack_override = if has_stack {
+        let is_stack_slot = |idx: usize| idx == 0 || idx >= tile_count;
+        // After swap: source_hwnd sits at idx_dst, target_hwnd sits at idx_src.
+        let src_in_stack = is_stack_slot(idx_dst);
+        let dst_in_stack = is_stack_slot(idx_src);
+        if src_in_stack && !dst_in_stack {
+            Some(source_hwnd)
+        } else if dst_in_stack && !src_in_stack {
+            Some(target_hwnd)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some(active_stack_override)
 }
 
 /// Cycle the window-to-tile assignment so the main region gets a different window.
@@ -261,15 +331,116 @@ pub fn set_tiling_mode(state: State<AppState>, app: tauri::AppHandle, mode: Stri
 #[tauri::command]
 pub fn cycle_tiling_layout(state: State<AppState>) {
     let desktop = *state.current_desktop.lock().unwrap();
-    let mut cycles = state.tiling_cycles.lock().unwrap();
-    let cycle = cycles.entry(desktop).or_insert(0);
-    *cycle += 1;
+    let config = state.config.lock().unwrap().clone();
+    let exclude_titles = config.effective_exclude_titles();
+    let visible_hwnds: Vec<isize> = desktop::get_visible_windows()
+        .iter()
+        .filter(|w| is_tileable_window(w, &config, &exclude_titles))
+        .map(|w| w.hwnd)
+        .collect();
+
+    {
+        let mut orders = state.window_orders.lock().unwrap();
+        let order = orders.entry(desktop).or_default();
+        sync_window_order(order, &visible_hwnds);
+        if order.len() >= 2 {
+            order.rotate_left(1);
+        }
+    }
+
     // Clear previous active stack selection so cycling rotates a new window to the top
     state.stack_states.lock().unwrap().remove(&desktop);
 }
 
+/// Swap two managed windows in the current desktop's tiling layout and re-apply tiling.
+/// Supports regular↔regular, regular→stack, and stack→regular swaps. No-op in Float mode.
+pub fn swap_windows_internal(
+    app: &tauri::AppHandle,
+    source_hwnd: isize,
+    target_hwnd: isize,
+) -> bool {
+    if source_hwnd == target_hwnd {
+        return false;
+    }
+
+    let state = app.state::<AppState>();
+    let desktop = *state.current_desktop.lock().unwrap();
+    let mode = state
+        .tiling_modes
+        .lock()
+        .unwrap()
+        .get(&desktop)
+        .copied()
+        .unwrap_or(tiling::TilingMode::Free);
+    if mode == tiling::TilingMode::Free {
+        return false;
+    }
+
+    let config = state.config.lock().unwrap().clone();
+    let exclude_titles = config.effective_exclude_titles();
+    let visible_hwnds: Vec<isize> = desktop::get_visible_windows()
+        .iter()
+        .filter(|w| is_tileable_window(w, &config, &exclude_titles))
+        .map(|w| w.hwnd)
+        .collect();
+
+    if visible_hwnds.len() < 2 {
+        return false;
+    }
+
+    let monitor_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let monitor_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let config_tiling = tiling::TilingConfig {
+        monitor_x: 0,
+        monitor_y: 0,
+        monitor_w: monitor_w as i32,
+        monitor_h: monitor_h as i32,
+        split_ratio_x: config.split_ratio_x,
+        split_ratio_y: config.split_ratio_y,
+        flip_main: config.flip_main,
+        top_spacing: config.top_spacing,
+        bottom_spacing: config.bottom_spacing,
+        left_spacing: config.left_spacing,
+        right_spacing: config.right_spacing,
+        inner_spacing: config.inner_spacing,
+    };
+    let tiles = tiling::calculate_tiles(mode, config_tiling, visible_hwnds.len());
+
+    let active_stack_override = {
+        let mut orders = state.window_orders.lock().unwrap();
+        let order = orders.entry(desktop).or_default();
+        sync_window_order(order, &visible_hwnds);
+        match compute_swap_plan(
+            order,
+            source_hwnd,
+            target_hwnd,
+            tiles.len(),
+            config.stack_enabled,
+        ) {
+            Some(override_hwnd) => override_hwnd,
+            None => return false,
+        }
+    };
+
+    println!(
+        "[tile_wm] swap_windows: 0x{:X} <-> 0x{:X} (active_stack_override={:?})",
+        source_hwnd, target_hwnd, active_stack_override
+    );
+
+    apply_tiling_internal_with_options(app, Some(source_hwnd), active_stack_override)
+}
+
 /// Core tiling logic callable from both the command and background threads.
 pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
+    apply_tiling_internal_with_options(app, None, None)
+}
+
+/// Core tiling logic with optional focus and active-stack-window overrides.
+fn apply_tiling_internal_with_options(
+    app: &tauri::AppHandle,
+    focus_override: Option<isize>,
+    active_stack_override: Option<isize>,
+) -> bool {
     let state = app.state::<AppState>();
     let desktop = *state.current_desktop.lock().unwrap();
     let mode = state
@@ -289,26 +460,27 @@ pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
     let windows = desktop::get_visible_windows();
 
     // Filter excluded, cloaked, topmost, and too-short windows
-    let min_h = config.min_window_height;
     let exclude_titles = config.effective_exclude_titles();
-    let mut filtered: Vec<_> = windows
+    let filtered_map: std::collections::HashMap<isize, &desktop::WindowInfo> = windows
         .iter()
-        .filter(|w| {
-            !w.is_cloaked
-                && !w.is_topmost
-                && !config
-                    .exclude_processes
-                    .iter()
-                    .any(|p| w.process_name.contains(p))
-                && !exclude_titles.iter().any(|t| w.title.contains(t))
-                && (w.rect.3 - w.rect.1) >= min_h
-        })
+        .filter(|w| is_tileable_window(w, &config, &exclude_titles))
+        .map(|w| (w.hwnd, w))
         .collect();
 
-    // Sort by HWND for a stable order across cycles (EnumWindows order is not guaranteed)
-    filtered.sort_by_key(|w| w.hwnd);
+    let visible_hwnds: Vec<isize> = filtered_map.keys().copied().collect();
+    let ordered_hwnds = {
+        let mut orders = state.window_orders.lock().unwrap();
+        let order = orders.entry(desktop).or_default();
+        sync_window_order(order, &visible_hwnds);
+        order.clone()
+    };
 
-    if filtered.is_empty() {
+    let ordered: Vec<&desktop::WindowInfo> = ordered_hwnds
+        .iter()
+        .filter_map(|h| filtered_map.get(h).copied())
+        .collect();
+
+    if ordered.is_empty() {
         crate::stack_bar::update_stack_bar(app, desktop, None);
         return false;
     }
@@ -332,19 +504,10 @@ pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
         inner_spacing: config.inner_spacing,
     };
 
-    let tiles = tiling::calculate_tiles(mode, config_tiling, filtered.len());
+    let tiles = tiling::calculate_tiles(mode, config_tiling, ordered.len());
 
-    // Apply tile positions to windows with cycle offset so the "main" region
-    // rotates among windows each time the user re-clicks the mode button.
-    let cycle = state
-        .tiling_cycles
-        .lock()
-        .unwrap()
-        .get(&desktop)
-        .copied()
-        .unwrap_or(0);
-    let n = tiles.len().min(filtered.len());
-    let has_stack = config.stack_enabled && filtered.len() > tiles.len() && !tiles.is_empty();
+    let n = tiles.len().min(ordered.len());
+    let has_stack = config.stack_enabled && ordered.len() > tiles.len() && !tiles.is_empty();
 
     if has_stack {
         let scale = app
@@ -365,8 +528,7 @@ pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
 
         // 1. Position sub-tiled windows (tiles[1..n])
         for (i, tile) in tiles.iter().enumerate().take(n).skip(1) {
-            let src_idx = (i + cycle as usize) % filtered.len();
-            let window_info = filtered[src_idx];
+            let window_info = ordered[i];
             unsafe {
                 let hwnd: HWND = std::mem::transmute(window_info.hwnd);
                 if window_info.is_minimized {
@@ -384,24 +546,24 @@ pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
             }
         }
 
-        // 2. Collect all windows belonging to the main stack (tiles[0] + leftovers)
-        let main_idx = cycle as usize % filtered.len();
-        let main_info = filtered[main_idx];
+        // 2. Collect all windows belonging to the main stack (ordered[0] + leftovers ordered[n..])
+        let main_info = ordered[0];
 
-        let mut stack_windows_info = Vec::with_capacity(1 + (filtered.len() - n));
+        let mut stack_windows_info = Vec::with_capacity(1 + (ordered.len() - n));
         stack_windows_info.push(main_info);
-        for i in n..filtered.len() {
-            let src_idx = (i + cycle as usize) % filtered.len();
-            stack_windows_info.push(filtered[src_idx]);
+        for window_info in ordered.iter().skip(n) {
+            stack_windows_info.push(*window_info);
         }
 
-        // Preserve the user's selected active stacked window if it is still in the stack
-        let prev_active = state
-            .stack_states
-            .lock()
-            .unwrap()
-            .get(&desktop)
-            .map(|s| s.active_hwnd);
+        // Choose active stacked window: explicit override > previous active > main_info
+        let prev_active = active_stack_override.or_else(|| {
+            state
+                .stack_states
+                .lock()
+                .unwrap()
+                .get(&desktop)
+                .map(|s| s.active_hwnd)
+        });
         let active_info = prev_active
             .and_then(|prev| stack_windows_info.iter().copied().find(|w| w.hwnd == prev))
             .unwrap_or(main_info);
@@ -466,17 +628,18 @@ pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
         };
         crate::stack_bar::update_stack_bar(app, desktop, Some(stack_state));
 
-        // 5. Focus active main-window unless menu is open
+        // 5. Focus override window (or active main-window) unless menu is open
         let menu_shown = *state.menu_shown.lock().unwrap();
         if !menu_shown {
+            let focus_raw = focus_override.unwrap_or(active_info.hwnd);
             unsafe {
-                let _ = SetForegroundWindow(active_hwnd);
+                let focus_hwnd: HWND = std::mem::transmute(focus_raw);
+                let _ = SetForegroundWindow(focus_hwnd);
             }
         }
     } else {
         for (i, tile) in tiles.iter().enumerate().take(n) {
-            let src_idx = (i + cycle as usize) % filtered.len();
-            let window_info = filtered[src_idx];
+            let window_info = ordered[i];
 
             unsafe {
                 let hwnd: HWND = std::mem::transmute(window_info.hwnd);
@@ -497,16 +660,16 @@ pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
             }
         }
 
-        // Move focus to the main (first tiled) window so the user can immediately
-        // interact with it, instead of keeping tile_wm as the active window.
+        // Move focus to the override window (or first tiled window) so the user can
+        // immediately interact with it, instead of keeping tile_wm as the active window.
         // Skip if the menu is currently shown to avoid stealing focus and
         // triggering the menu's focus-loss close logic.
         let menu_shown = *state.menu_shown.lock().unwrap();
         if n > 0 && !menu_shown {
-            let main_idx = cycle as usize % filtered.len();
+            let focus_raw = focus_override.unwrap_or(ordered[0].hwnd);
             unsafe {
-                let main_hwnd: HWND = std::mem::transmute(filtered[main_idx].hwnd);
-                let _ = SetForegroundWindow(main_hwnd);
+                let focus_hwnd: HWND = std::mem::transmute(focus_raw);
+                let _ = SetForegroundWindow(focus_hwnd);
             }
         }
 
@@ -972,9 +1135,6 @@ pub fn toggle_flip_main(state: State<AppState>) -> bool {
         flipped = config.flip_main;
         config::save_config(&config);
     }
-    // Reset cycle so flip swaps main↔sub directly instead of cycling
-    let desktop = *state.current_desktop.lock().unwrap();
-    state.tiling_cycles.lock().unwrap().insert(desktop, 0);
     flipped
 }
 
@@ -1027,4 +1187,81 @@ pub fn capture_current_desktop(state: State<AppState>) -> Result<(), String> {
 pub fn get_desktop_thumbnail(number: i32, state: State<AppState>) -> Option<desktop::ThumbnailData> {
     let thumbnails = state.desktop_thumbnails.lock().unwrap();
     thumbnails.get(&number).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_window_order_initializes_sorted_and_preserves_custom_order() {
+        let mut order = Vec::new();
+        sync_window_order(&mut order, &[30, 10, 20]);
+        assert_eq!(order, vec![10, 20, 30]);
+
+        // Swap 10 and 20
+        order.swap(0, 1);
+        assert_eq!(order, vec![20, 10, 30]);
+
+        // Re-sync with same windows -> preserves swapped order
+        sync_window_order(&mut order, &[30, 10, 20]);
+        assert_eq!(order, vec![20, 10, 30]);
+
+        // Close 10 and open 40, 5 -> removes 10 and appends new windows sorted
+        sync_window_order(&mut order, &[40, 30, 5, 20]);
+        assert_eq!(order, vec![20, 30, 5, 40]);
+    }
+
+    #[test]
+    fn compute_swap_plan_regular_to_regular_no_stack() {
+        // 3Win with 3 windows -> no stack
+        let mut order = vec![10, 20, 30];
+        let res = compute_swap_plan(&mut order, 10, 30, 3, true);
+        assert_eq!(res, Some(None));
+        assert_eq!(order, vec![30, 20, 10]);
+
+        // Same window -> None
+        assert_eq!(compute_swap_plan(&mut order, 20, 20, 3, true), None);
+    }
+
+    #[test]
+    fn compute_swap_plan_regular_to_regular_with_stack() {
+        // 3Win with 4 windows: stack = {10 (idx 0), 40 (idx 3)}, regular = {20 (idx 1), 30 (idx 2)}
+        let mut order = vec![10, 20, 30, 40];
+        let res = compute_swap_plan(&mut order, 20, 30, 3, true);
+        assert_eq!(res, Some(None));
+        assert_eq!(order, vec![10, 30, 20, 40]);
+    }
+
+    #[test]
+    fn compute_swap_plan_regular_and_stack_leftover() {
+        // 2Win with 3 windows: stack = {10 (idx 0), 30 (idx 2)}, regular = {20 (idx 1)}
+        // Case 1: Drag regular 20 onto active stacked window 30 -> 20 enters stack & becomes active
+        let mut order = vec![10, 20, 30];
+        let res = compute_swap_plan(&mut order, 20, 30, 2, true);
+        assert_eq!(res, Some(Some(20)));
+        assert_eq!(order, vec![10, 30, 20]);
+
+        // Case 2: Drag active stacked window 20 onto regular 30 -> 30 enters stack & becomes active
+        let res2 = compute_swap_plan(&mut order, 20, 30, 2, true);
+        assert_eq!(res2, Some(Some(30)));
+        assert_eq!(order, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn compute_swap_plan_regular_and_stack_main_slot() {
+        // 2Win with 3 windows: stack = {10 (idx 0), 30 (idx 2)}, regular = {20 (idx 1)}
+        // Case 1: Drag active stacked window 10 (idx 0) onto regular 20 (idx 1)
+        // -> 20 moves to idx 0 (stack) and becomes active
+        let mut order = vec![10, 20, 30];
+        let res = compute_swap_plan(&mut order, 10, 20, 2, true);
+        assert_eq!(res, Some(Some(20)));
+        assert_eq!(order, vec![20, 10, 30]);
+
+        // Case 2: Drag regular 10 (idx 1) onto active stacked window 20 (idx 0)
+        // -> 10 moves to idx 0 (stack) and becomes active
+        let res2 = compute_swap_plan(&mut order, 10, 20, 2, true);
+        assert_eq!(res2, Some(Some(10)));
+        assert_eq!(order, vec![10, 20, 30]);
+    }
 }
