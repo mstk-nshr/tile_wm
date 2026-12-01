@@ -46,9 +46,9 @@ Built with [Tauri v2](https://v2.tauri.app/) (Rust + Web frontend), it is lightw
 
 Automatically arranges windows on the active virtual desktop according to the selected layout.
 
-The taskbar provides a **Float** button (<img src="public/icons/float.png" width="20" alt="float"/> no tiling / free placement) and **3 customizable tiling buttons** (defaults: `lr_left`, `lr_split_r_main_l`, `grid4_tl`).
+The taskbar provides a **Float** button (<img src="public/icons/float.png" width="20" alt="float"/> no tiling / free placement) and **customizable tiling buttons** whose count and initial layouts are configured by `tile_layouts` in `config.toml` (defaults to 3 buttons: `lr_left`, `lr_split_r_main_l`, `grid4_tl`). Adding or removing entries in `tile_layouts` changes the number of tiling buttons displayed on the taskbar (an empty array `[]` shows only the Float button; empty strings `""` are automatically filled with fallback layouts).
 
-Right-clicking any of the 3 tiling buttons opens a **4×4 layout picker popup** where you can choose from **16 preset layouts**. Selecting a candidate immediately updates the button icon and its tiling behavior, and persists the assignment to `config.toml` (`tile_layouts`).
+Right-clicking any tiling button opens a **4×4 layout picker popup** where you can choose from **16 preset layouts**. Selecting a candidate immediately updates the button icon and its tiling behavior, and persists the assignment to `config.toml` (`tile_layouts`).
 
 | Icon | Layout ID | Layout (Main Window Position) |
 |------|-----------|-------------------------------|
@@ -76,7 +76,7 @@ Right-clicking any of the 3 tiling buttons opens a **4×4 layout picker popup** 
 ### 🔄 Layout Cycle / Customization
 
 - **Cycle**: Clicking the currently active tiling button again rotates windows across slots so the next window moves into the main area
-- **Customize Button**: Right-clicking any of the 3 tiling buttons lets you pick any of the 16 layouts; if the button is currently active, the new layout is applied immediately to the current desktop
+- **Customize Button**: Right-clicking any tiling button lets you pick any of the 16 layouts; if the button is currently active, the new layout is applied immediately to the current desktop. You can also change the number of buttons by adding/removing entries in `tile_layouts` in `config.toml`
 
 ### 📌 Float Mode
 
@@ -199,7 +199,7 @@ It can also be opened directly via the menu's **📝 Edit config.toml**.
 | `button_highlight_fg_rgb` | integer array | `[255, 255, 255]` | Button hover text color (RGB) |
 | `button_highlight_bg_rgb` | integer array | `[255, 255, 255]` | Button hover background color (RGB) |
 | `flip_main` | boolean | `false` | Flip left/right orientation for `Win + Arrow` snapping |
-| `tile_layouts` | string array | `["lr_left", "lr_split_r_main_l", "grid4_tl"]` | Layout IDs assigned to the 3 customizable tiling buttons (see layout table above) |
+| `tile_layouts` | string array | `["lr_left", "lr_split_r_main_l", "grid4_tl"]` | Layout IDs assigned to the taskbar tiling buttons; the array length determines how many tiling buttons are shown (see layout table above; `[]` shows Float only) |
 | `min_window_height` | integer | `220` | Minimum window height for tiling (pixels) |
 | `top_spacing` | integer | `40` | Top screen margin (taskbar height) |
 | `bottom_spacing` | integer | `10` | Bottom screen margin |

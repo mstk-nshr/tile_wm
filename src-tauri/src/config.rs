@@ -51,17 +51,20 @@ pub struct Config {
 }
 
 impl Config {
-    /// Returns the 3 customizable tiling button layout IDs, filling invalid or missing
-    /// entries with their canonical defaults.
-    pub fn normalized_tile_layouts(&self) -> [String; 3] {
-        let defaults = crate::tiling::DEFAULT_TILE_LAYOUTS;
-        std::array::from_fn(|i| {
-            self.tile_layouts
-                .get(i)
-                .and_then(|id| crate::tiling::TilingMode::from_layout_id(id))
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| defaults[i].to_string())
-        })
+    /// Returns the customizable tiling button layout IDs, preserving the configured count
+    /// (including 0, 1, 2, 4, 5, ...) while replacing any invalid or empty entry with a
+    /// canonical fallback layout ID.
+    pub fn normalized_tile_layouts(&self) -> Vec<String> {
+        let fallbacks = crate::tiling::FALLBACK_TILE_LAYOUTS;
+        self.tile_layouts
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                crate::tiling::TilingMode::from_layout_id(id)
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_else(|| fallbacks[i % fallbacks.len()].to_string())
+            })
+            .collect()
     }
 
     /// Returns exclude_titles with "PopupHost" always included.
@@ -474,28 +477,34 @@ args = []
 
     #[test]
     fn tile_layouts_round_trip_and_normalization() {
+        // Omitted key -> defaults to 3 buttons
         let input = "# Header\nbar_height = 36\n";
         let mut cfg: Config = toml::from_str(input).expect("parse");
         assert_eq!(
             cfg.normalized_tile_layouts(),
-            [
+            vec![
                 "lr_left".to_string(),
                 "lr_split_r_main_l".to_string(),
                 "grid4_tl".to_string()
             ]
         );
 
+        // Custom count (5 buttons) with an invalid entry -> preserves count & normalizes invalid
         cfg.tile_layouts = vec![
             "tb_top".into(),
             "col3_split_cr".into(),
             "invalid_layout".into(),
+            "col3_split_lr".into(),
+            "".into(),
         ];
         assert_eq!(
             cfg.normalized_tile_layouts(),
-            [
+            vec![
                 "tb_top".to_string(),
                 "col3_split_cr".to_string(),
-                "grid4_tl".to_string()
+                "grid4_tl".to_string(),
+                "col3_split_lr".to_string(),
+                "col3_split_c".to_string(),
             ]
         );
 
@@ -503,11 +512,21 @@ args = []
         let reparsed: Config = toml::from_str(&out).expect("reparse");
         assert_eq!(
             reparsed.normalized_tile_layouts(),
-            [
+            vec![
                 "tb_top".to_string(),
                 "col3_split_cr".to_string(),
-                "grid4_tl".to_string()
+                "grid4_tl".to_string(),
+                "col3_split_lr".to_string(),
+                "col3_split_c".to_string(),
             ]
         );
+
+        // Explicit empty array -> 0 tiling buttons (Float only)
+        let empty_input = "bar_height = 36\ntile_layouts = []\n";
+        let empty_cfg: Config = toml::from_str(empty_input).expect("parse empty");
+        assert!(empty_cfg.normalized_tile_layouts().is_empty());
+        let empty_out = render_config_preserving_comments(empty_input, &empty_cfg);
+        let empty_reparsed: Config = toml::from_str(&empty_out).expect("reparse empty");
+        assert!(empty_reparsed.normalized_tile_layouts().is_empty());
     }
 }

@@ -45,7 +45,7 @@ pub struct ConfigResponse {
     pub stack_tab_max_width: i32,
     pub stack_tab_font_size: i32,
     #[serde(default)]
-    pub tile_layouts: Vec<String>,
+    pub tile_layouts: Option<Vec<String>>,
     pub apps: Vec<config::AppConfig>,
 }
 
@@ -81,7 +81,7 @@ pub fn get_config(state: State<AppState>) -> ConfigResponse {
         stack_tab_active_bg_rgb: config.stack_tab_active_bg_rgb,
         stack_tab_max_width: config.stack_tab_max_width,
         stack_tab_font_size: config.stack_tab_font_size,
-        tile_layouts: config.normalized_tile_layouts().to_vec(),
+        tile_layouts: Some(config.normalized_tile_layouts()),
         apps: config.apps.clone(),
     }
 }
@@ -120,9 +120,9 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
         config.stack_tab_active_bg_rgb = new_config.stack_tab_active_bg_rgb;
         config.stack_tab_max_width = new_config.stack_tab_max_width;
         config.stack_tab_font_size = new_config.stack_tab_font_size;
-        if !new_config.tile_layouts.is_empty() {
-            config.tile_layouts = new_config.tile_layouts;
-            config.tile_layouts = config.normalized_tile_layouts().to_vec();
+        if let Some(tile_layouts) = new_config.tile_layouts {
+            config.tile_layouts = tile_layouts;
+            config.tile_layouts = config.normalized_tile_layouts();
         }
         config.apps = new_config.apps;
         config::save_config(&config);

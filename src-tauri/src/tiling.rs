@@ -2,6 +2,26 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TILE_LAYOUTS: [&str; 3] = ["lr_left", "lr_split_r_main_l", "grid4_tl"];
 
+/// Ordered fallback list used when a slot in `config.tile_layouts` is empty or invalid.
+pub const FALLBACK_TILE_LAYOUTS: [&str; 16] = [
+    "lr_left",
+    "lr_split_r_main_l",
+    "grid4_tl",
+    "col3_split_r",
+    "col3_split_c",
+    "col3_split_lr",
+    "tb_top",
+    "tb_bottom",
+    "lr_right",
+    "lr_split_l_main_r",
+    "tb_split_t_main_b",
+    "tb_split_b_main_t",
+    "grid4_tr",
+    "col3_split_l",
+    "col3_split_cr",
+    "col3_split_cl",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TilingMode {

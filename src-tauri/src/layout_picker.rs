@@ -37,17 +37,14 @@ pub fn is_picker_shown() -> bool {
 
 #[tauri::command]
 pub fn get_layout_picker_state(state: State<AppState>) -> LayoutPickerState {
-    let slot = (*PICKER_SLOT.lock().unwrap()).min(2);
-    let layouts = state
-        .config
-        .lock()
-        .unwrap()
-        .normalized_tile_layouts()
-        .to_vec();
-    let current_layout = layouts
-        .get(slot)
-        .cloned()
-        .unwrap_or_else(|| crate::tiling::DEFAULT_TILE_LAYOUTS[slot].to_string());
+    let layouts = state.config.lock().unwrap().normalized_tile_layouts();
+    let raw_slot = *PICKER_SLOT.lock().unwrap();
+    let slot = if layouts.is_empty() {
+        0
+    } else {
+        raw_slot.min(layouts.len() - 1)
+    };
+    let current_layout = layouts.get(slot).cloned().unwrap_or_default();
     LayoutPickerState {
         slot,
         current_layout,
@@ -71,9 +68,6 @@ pub fn select_tile_layout(
     slot: usize,
     layout: String,
 ) -> Result<Vec<String>, String> {
-    if slot >= 3 {
-        return Err(format!("invalid tile button slot: {}", slot));
-    }
     let canonical = TilingMode::from_layout_id(&layout)
         .ok_or_else(|| format!("unknown tile layout: {}", layout))?
         .as_str()
@@ -81,9 +75,12 @@ pub fn select_tile_layout(
 
     let layouts = {
         let mut cfg = state.config.lock().unwrap();
-        let mut arr = cfg.normalized_tile_layouts();
-        arr[slot] = canonical.clone();
-        cfg.tile_layouts = arr.to_vec();
+        let mut vec = cfg.normalized_tile_layouts();
+        if slot >= vec.len() {
+            return Err(format!("invalid tile button slot: {}", slot));
+        }
+        vec[slot] = canonical.clone();
+        cfg.tile_layouts = vec;
         config::save_config(&cfg);
         cfg.tile_layouts.clone()
     };
@@ -102,12 +99,13 @@ pub fn select_tile_layout(
     Ok(layouts)
 }
 
-/// Show the layout picker popup for taskbar button `slot` (0..=2).
+/// Show the layout picker popup for taskbar button `slot` (0..tile_layouts.len()).
 /// `(x, y, w, h)` is the clicked button's rect in physical pixels; `pop_w`/`pop_h` the popup size in physical pixels.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn show_layout_picker(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     slot: usize,
     x: i32,
     y: i32,
@@ -116,7 +114,8 @@ pub async fn show_layout_picker(
     pop_w: i32,
     pop_h: i32,
 ) -> Result<(), String> {
-    if slot >= 3 {
+    let slot_count = state.config.lock().unwrap().tile_layouts.len();
+    if slot >= slot_count {
         return Err(format!("invalid tile button slot: {}", slot));
     }
 

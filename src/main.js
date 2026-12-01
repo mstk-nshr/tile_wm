@@ -12,12 +12,14 @@ let uwpIconSize = 40; // updated by loadConfig()
 // ─── DOM refs ─────────────────────────────────────────────────────────────
 const taskbar = document.getElementById("taskbar");
 const desktopSection = document.getElementById("desktop-section");
-const tilingBtns = document.querySelectorAll(".tiling-btn");
+const tilingSection = document.getElementById("tiling-section");
 const menuBtn = document.getElementById("menu-btn");
 const floatWindow = document.getElementById("float-window");
 const floatHeader = document.getElementById("float-header");
 const floatDesktopBtns = document.getElementById("float-desktop-btns");
-const floatTilingBtns = document.querySelectorAll(".float-tiling-btn");
+const floatTilingBtnsContainer = document.getElementById("float-tiling-btns");
+let tilingBtns = [];
+let floatTilingBtns = [];
 let desktopBtns = [];
 let floatDskBtns = [];
 
@@ -39,6 +41,10 @@ async function init() {
     await loadConfig();
   } catch (e) {
     console.error("Config load failed (non-fatal):", e);
+    renderTilingButtons();
+  }
+  if (tilingBtns.length === 0) {
+    renderTilingButtons();
   }
   try {
     await loadDesktopState();
@@ -63,61 +69,6 @@ async function init() {
       const num = parseInt(btn.dataset.desktop);
       switchDesktop(num);
     });
-  });
-
-  // Tiling mode switching
-  tilingBtns.forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      invoke("hide_layout_picker").catch(() => {});
-      const mode = btn.dataset.mode;
-      if (mode === currentMode) {
-        // Same mode clicked again — cycle the layout
-        try {
-          await invoke("cycle_tiling_layout");
-          await invoke("apply_tiling");
-        } catch (e) {
-          console.error("Cycle layout failed:", e);
-        }
-      } else {
-        await setTilingMode(mode);
-      }
-    });
-
-    if (btn.dataset.slot !== undefined) {
-      btn.addEventListener("contextmenu", async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const slot = parseInt(btn.dataset.slot, 10);
-        if (isNaN(slot)) return;
-        await openLayoutPicker(btn, slot);
-      });
-    }
-  });
-  floatTilingBtns.forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      invoke("hide_layout_picker").catch(() => {});
-      const mode = btn.dataset.mode;
-      if (mode === currentMode) {
-        try {
-          await invoke("cycle_tiling_layout");
-          await invoke("apply_tiling");
-        } catch (e) {
-          console.error("Cycle layout failed:", e);
-        }
-      } else {
-        await setTilingMode(mode);
-      }
-    });
-
-    if (btn.dataset.slot !== undefined) {
-      btn.addEventListener("contextmenu", async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const slot = parseInt(btn.dataset.slot, 10);
-        if (isNaN(slot)) return;
-        await openLayoutPicker(btn, slot);
-      });
-    }
   });
 
   // Clicking elsewhere on the taskbar closes the layout picker
@@ -315,7 +266,7 @@ async function loadConfig() {
     if (config && config.button_highlight_bg_rgb) {
       taskbar.style.setProperty('--button-highlight-bg-rgb', config.button_highlight_bg_rgb.join(', '));
     }
-    updateTilingIcons();
+    renderTilingButtons();
     await renderAppsSection();
   } catch (e) {
     console.error("Failed to load config:", e);
@@ -468,19 +419,121 @@ async function renderAppsSection() {
 }
 
 function getTileLayouts() {
-  if (config && Array.isArray(config.tile_layouts) && config.tile_layouts.length >= 3) {
+  if (config && Array.isArray(config.tile_layouts)) {
     return config.tile_layouts;
   }
   return DEFAULT_TILE_LAYOUTS;
 }
 
+function attachTilingButtonEvents(btn) {
+  btn.addEventListener("click", async () => {
+    invoke("hide_layout_picker").catch(() => {});
+    const mode = btn.dataset.mode;
+    if (mode === currentMode) {
+      try {
+        await invoke("cycle_tiling_layout");
+        await invoke("apply_tiling");
+      } catch (e) {
+        console.error("Cycle layout failed:", e);
+      }
+    } else {
+      await setTilingMode(mode);
+    }
+  });
+
+  if (btn.dataset.slot !== undefined) {
+    btn.addEventListener("contextmenu", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const slot = parseInt(btn.dataset.slot, 10);
+      if (isNaN(slot)) return;
+      await openLayoutPicker(btn, slot);
+    });
+  }
+}
+
+function renderTilingButtons() {
+  const layouts = getTileLayouts();
+
+  if (tilingSection) {
+    tilingSection.innerHTML = "";
+
+    const freeBtn = document.createElement("button");
+    freeBtn.id = "tiling-free";
+    freeBtn.className = "tiling-btn";
+    freeBtn.dataset.mode = "free";
+    freeBtn.title = "Float mode";
+    freeBtn.innerHTML = `<span class="icon"><img src="/icons/float.png" alt="Float" /></span>`;
+    attachTilingButtonEvents(freeBtn);
+    tilingSection.appendChild(freeBtn);
+
+    layouts.forEach((layoutId, slot) => {
+      const meta = getLayoutMeta(layoutId);
+      const btn = document.createElement("button");
+      btn.id = `tiling-slot-${slot}`;
+      btn.className = "tiling-btn";
+      btn.dataset.slot = String(slot);
+      btn.dataset.mode = meta.id;
+      btn.title = `${meta.label}（右クリックで変更）`;
+
+      const iconSpan = document.createElement("span");
+      iconSpan.className = "icon";
+      const img = document.createElement("img");
+      img.src = meta.icon;
+      img.alt = meta.label;
+      img.draggable = false;
+      iconSpan.appendChild(img);
+      btn.appendChild(iconSpan);
+
+      attachTilingButtonEvents(btn);
+      tilingSection.appendChild(btn);
+    });
+
+    tilingBtns = Array.from(tilingSection.querySelectorAll(".tiling-btn"));
+  }
+
+  if (floatTilingBtnsContainer) {
+    floatTilingBtnsContainer.innerHTML = "";
+
+    const freeBtn = document.createElement("button");
+    freeBtn.className = "float-tiling-btn";
+    freeBtn.dataset.mode = "free";
+    freeBtn.textContent = "Free";
+    attachTilingButtonEvents(freeBtn);
+    floatTilingBtnsContainer.appendChild(freeBtn);
+
+    layouts.forEach((layoutId, slot) => {
+      const meta = getLayoutMeta(layoutId);
+      const btn = document.createElement("button");
+      btn.className = "float-tiling-btn";
+      btn.dataset.slot = String(slot);
+      btn.dataset.mode = meta.id;
+      btn.title = `${meta.label}（右クリックで変更）`;
+      btn.textContent = `Tile ${slot + 1}`;
+      attachTilingButtonEvents(btn);
+      floatTilingBtnsContainer.appendChild(btn);
+    });
+
+    floatTilingBtns = Array.from(floatTilingBtnsContainer.querySelectorAll(".float-tiling-btn"));
+  }
+
+  updateTilingUI(currentMode);
+  requestAnimationFrame(() => fitWindowToContent(true));
+}
+
 function updateTilingIcons() {
   const layouts = getTileLayouts();
-  const slotIds = ["tiling-2w", "tiling-3w", "tiling-4w"];
-  slotIds.forEach((id, slot) => {
-    const layoutId = layouts[slot] || DEFAULT_TILE_LAYOUTS[slot];
+  const existingSlots = tilingSection
+    ? tilingSection.querySelectorAll(".tiling-btn[data-slot]").length
+    : -1;
+  if (existingSlots !== layouts.length) {
+    renderTilingButtons();
+    return;
+  }
+
+  layouts.forEach((layoutId, slot) => {
     const meta = getLayoutMeta(layoutId);
-    const btn = document.getElementById(id);
+    const btn = tilingSection?.querySelector(`.tiling-btn[data-slot="${slot}"]`);
     if (btn) {
       btn.dataset.mode = meta.id;
       btn.title = `${meta.label}（右クリックで変更）`;
@@ -490,7 +543,7 @@ function updateTilingIcons() {
         img.alt = meta.label;
       }
     }
-    const floatBtn = document.querySelector(`.float-tiling-btn[data-slot="${slot}"]`);
+    const floatBtn = floatTilingBtnsContainer?.querySelector(`.float-tiling-btn[data-slot="${slot}"]`);
     if (floatBtn) {
       floatBtn.dataset.mode = meta.id;
       floatBtn.title = `${meta.label}（右クリックで変更）`;
