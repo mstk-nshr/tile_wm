@@ -1,6 +1,6 @@
 {
   "productName": "tile_wm",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "identifier": "com.tile-wm.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -55,6 +55,22 @@
         "dragDropEnabled": false,
         "width": 400,
         "height": 28
+      },
+      {
+        "title": "tile_wm layout picker",
+        "label": "layout_picker",
+        "url": "layout_picker.html",
+        "fullscreen": false,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false,
+        "shadow": false,
+        "width": 224,
+        "height": 228
       }
     ],
     "security": {

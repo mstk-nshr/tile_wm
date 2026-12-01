@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { DEFAULT_TILE_LAYOUTS, getLayoutMeta } from "./layouts.js";
 
 // ─── State ─────────────────────────────────────────────────────────────────
 let currentDesktop = 1;
@@ -66,21 +67,9 @@ async function init() {
 
   // Tiling mode switching
   tilingBtns.forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
+    btn.addEventListener("click", async () => {
+      invoke("hide_layout_picker").catch(() => {});
       const mode = btn.dataset.mode;
-      // CTRL+click on 2/3/4Win toggles flip_main
-      if (e.ctrlKey && mode !== "free") {
-        try {
-          const flipped = await invoke("toggle_flip_main");
-          if (config) config.flip_main = flipped;
-          // Re-apply tiling with new flip state
-          await invoke("apply_tiling");
-          updateTilingIcons();
-        } catch (e2) {
-          console.error("toggle_flip_main failed:", e2);
-        }
-        return;
-      }
       if (mode === currentMode) {
         // Same mode clicked again — cycle the layout
         try {
@@ -93,22 +82,21 @@ async function init() {
         await setTilingMode(mode);
       }
     });
+
+    if (btn.dataset.slot !== undefined) {
+      btn.addEventListener("contextmenu", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const slot = parseInt(btn.dataset.slot, 10);
+        if (isNaN(slot)) return;
+        await openLayoutPicker(btn, slot);
+      });
+    }
   });
   floatTilingBtns.forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
+    btn.addEventListener("click", async () => {
+      invoke("hide_layout_picker").catch(() => {});
       const mode = btn.dataset.mode;
-      // CTRL+click on 2/3/4Win toggles flip_main
-      if (e.ctrlKey && mode !== "free") {
-        try {
-          const flipped = await invoke("toggle_flip_main");
-          if (config) config.flip_main = flipped;
-          await invoke("apply_tiling");
-          updateTilingIcons();
-        } catch (e2) {
-          console.error("toggle_flip_main failed:", e2);
-        }
-        return;
-      }
       if (mode === currentMode) {
         try {
           await invoke("cycle_tiling_layout");
@@ -120,11 +108,27 @@ async function init() {
         await setTilingMode(mode);
       }
     });
+
+    if (btn.dataset.slot !== undefined) {
+      btn.addEventListener("contextmenu", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const slot = parseInt(btn.dataset.slot, 10);
+        if (isNaN(slot)) return;
+        await openLayoutPicker(btn, slot);
+      });
+    }
+  });
+
+  // Clicking elsewhere on the taskbar closes the layout picker
+  document.addEventListener("click", () => {
+    invoke("hide_layout_picker").catch(() => {});
   });
 
   // Menu — opens a separate popup window via Rust
   menuBtn.addEventListener("click", async (e) => {
     e.stopPropagation();
+    invoke("hide_layout_picker").catch(() => {});
     try {
       await invoke("show_menu_window");
     } catch (err) {
@@ -175,6 +179,23 @@ async function init() {
     });
   } catch (e) {
     console.error("apps-changed listen failed:", e);
+  }
+
+  try {
+    await listen("tile-layouts-changed", async (event) => {
+      const { slot, layout, layouts } = event.payload || {};
+      const slotBtn = document.querySelector(`.tiling-btn[data-slot="${slot}"]`);
+      const wasActive = !!(slotBtn && slotBtn.classList.contains("active"));
+      if (config && Array.isArray(layouts)) {
+        config.tile_layouts = layouts;
+      }
+      updateTilingIcons();
+      if (wasActive && layout) {
+        await setTilingMode(layout);
+      }
+    });
+  } catch (e) {
+    console.error("tile-layouts-changed listen failed:", e);
   }
 
   updateDesktopIcons();
@@ -446,24 +467,57 @@ async function renderAppsSection() {
   requestAnimationFrame(() => fitWindowToContent(true));
 }
 
-function tilingIconName(mode) {
-  const suffix = config?.flip_main ? "-R.png" : ".png";
-  switch (mode) {
-    case "2windows": return "/icons/2Win" + suffix;
-    case "3windows": return "/icons/3Win" + suffix;
-    case "4windows": return "/icons/4Win" + suffix;
-    default: return "/icons/float.png";
+function getTileLayouts() {
+  if (config && Array.isArray(config.tile_layouts) && config.tile_layouts.length >= 3) {
+    return config.tile_layouts;
   }
+  return DEFAULT_TILE_LAYOUTS;
 }
 
 function updateTilingIcons() {
-  const modeToId = { "2windows": "tiling-2w", "3windows": "tiling-3w", "4windows": "tiling-4w" };
-  for (const [mode, id] of Object.entries(modeToId)) {
+  const layouts = getTileLayouts();
+  const slotIds = ["tiling-2w", "tiling-3w", "tiling-4w"];
+  slotIds.forEach((id, slot) => {
+    const layoutId = layouts[slot] || DEFAULT_TILE_LAYOUTS[slot];
+    const meta = getLayoutMeta(layoutId);
     const btn = document.getElementById(id);
     if (btn) {
+      btn.dataset.mode = meta.id;
+      btn.title = `${meta.label}（右クリックで変更）`;
       const img = btn.querySelector(".icon img");
-      if (img) img.src = tilingIconName(mode);
+      if (img) {
+        img.src = meta.icon;
+        img.alt = meta.label;
+      }
     }
+    const floatBtn = document.querySelector(`.float-tiling-btn[data-slot="${slot}"]`);
+    if (floatBtn) {
+      floatBtn.dataset.mode = meta.id;
+      floatBtn.title = `${meta.label}（右クリックで変更）`;
+    }
+  });
+  updateTilingUI(currentMode);
+}
+
+const LAYOUT_PICKER_WIDTH = 224;
+const LAYOUT_PICKER_HEIGHT = 228;
+
+async function openLayoutPicker(btn, slot) {
+  const r = btn.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const pos = await getCurrentWindow().outerPosition();
+  try {
+    await invoke("show_layout_picker", {
+      slot,
+      x: Math.round(pos.x + r.left * dpr),
+      y: Math.round(pos.y + r.top * dpr),
+      w: Math.round(r.width * dpr),
+      h: Math.round(r.height * dpr),
+      popW: Math.round(LAYOUT_PICKER_WIDTH * dpr),
+      popH: Math.round(LAYOUT_PICKER_HEIGHT * dpr),
+    });
+  } catch (err) {
+    console.error("show_layout_picker failed:", err);
   }
 }
 
@@ -1117,8 +1171,9 @@ window.addEventListener("keydown", async (e) => {
   if (e.key === "Escape") {
     try {
       await invoke("hide_menu_window");
+      await invoke("hide_layout_picker");
     } catch (err) {
-      console.error("Failed to hide menu window via ESC:", err);
+      console.error("Failed to hide popup windows via ESC:", err);
     }
   }
   // F12: print window diagnostic list to Rust stdout

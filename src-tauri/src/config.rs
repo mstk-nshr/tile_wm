@@ -46,10 +46,24 @@ pub struct Config {
     pub stack_tab_active_bg_rgb: [u8; 3],
     pub stack_tab_max_width: i32,
     pub stack_tab_font_size: i32,
+    pub tile_layouts: Vec<String>,
     pub apps: Vec<AppConfig>,
 }
 
 impl Config {
+    /// Returns the 3 customizable tiling button layout IDs, filling invalid or missing
+    /// entries with their canonical defaults.
+    pub fn normalized_tile_layouts(&self) -> [String; 3] {
+        let defaults = crate::tiling::DEFAULT_TILE_LAYOUTS;
+        std::array::from_fn(|i| {
+            self.tile_layouts
+                .get(i)
+                .and_then(|id| crate::tiling::TilingMode::from_layout_id(id))
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| defaults[i].to_string())
+        })
+    }
+
     /// Returns exclude_titles with "PopupHost" always included.
     /// Even if the user's config.toml does not contain "PopupHost", it will be
     /// treated as excluded at runtime.
@@ -93,6 +107,10 @@ impl Default for Config {
             stack_tab_active_bg_rgb: [53, 155, 234],
             stack_tab_max_width: 240,
             stack_tab_font_size: 12,
+            tile_layouts: crate::tiling::DEFAULT_TILE_LAYOUTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             apps: vec![],
         }
     }
@@ -190,6 +208,8 @@ pub fn render_config_preserving_comments(existing: &str, config: &Config) -> Str
         "stack_tab_font_size",
         config.stack_tab_font_size as i64,
     );
+    let normalized_layouts = config.normalized_tile_layouts();
+    set_str_array(root, "tile_layouts", &normalized_layouts);
 
     set_apps(&mut doc, &config.apps);
 
@@ -450,5 +470,44 @@ args = []
         assert!(out.contains("# Header"));
         let reparsed: Config = toml::from_str(&out).expect("reparse folder apps");
         assert_eq!(reparsed.apps, cfg.apps);
+    }
+
+    #[test]
+    fn tile_layouts_round_trip_and_normalization() {
+        let input = "# Header\nbar_height = 36\n";
+        let mut cfg: Config = toml::from_str(input).expect("parse");
+        assert_eq!(
+            cfg.normalized_tile_layouts(),
+            [
+                "lr_left".to_string(),
+                "lr_split_r_main_l".to_string(),
+                "grid4_tl".to_string()
+            ]
+        );
+
+        cfg.tile_layouts = vec![
+            "tb_top".into(),
+            "col3_split_cr".into(),
+            "invalid_layout".into(),
+        ];
+        assert_eq!(
+            cfg.normalized_tile_layouts(),
+            [
+                "tb_top".to_string(),
+                "col3_split_cr".to_string(),
+                "grid4_tl".to_string()
+            ]
+        );
+
+        let out = render_config_preserving_comments(input, &cfg);
+        let reparsed: Config = toml::from_str(&out).expect("reparse");
+        assert_eq!(
+            reparsed.normalized_tile_layouts(),
+            [
+                "tb_top".to_string(),
+                "col3_split_cr".to_string(),
+                "grid4_tl".to_string()
+            ]
+        );
     }
 }

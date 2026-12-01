@@ -4,6 +4,7 @@ mod config;
 mod desktop;
 mod folder_popup;
 mod hotkey;
+mod layout_picker;
 mod stack_bar;
 pub mod tiling;
 mod win_event;
@@ -184,6 +185,10 @@ pub fn run() {
             folder_popup::resize_folder_popup,
             folder_popup::get_folder_popup_index,
             folder_popup::notify_apps_changed,
+            layout_picker::show_layout_picker,
+            layout_picker::hide_layout_picker,
+            layout_picker::get_layout_picker_state,
+            layout_picker::select_tile_layout,
             commands::quit_app,
             commands::reload_app,
             commands::set_window_size,

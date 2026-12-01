@@ -16,6 +16,7 @@ export default defineConfig({
         menu: "menu.html",
         folder: "folder.html",
         stack_bar: "stack_bar.html",
+        layout_picker: "layout_picker.html",
       },
     },
   },

@@ -44,6 +44,8 @@ pub struct ConfigResponse {
     pub stack_tab_active_bg_rgb: [u8; 3],
     pub stack_tab_max_width: i32,
     pub stack_tab_font_size: i32,
+    #[serde(default)]
+    pub tile_layouts: Vec<String>,
     pub apps: Vec<config::AppConfig>,
 }
 
@@ -79,6 +81,7 @@ pub fn get_config(state: State<AppState>) -> ConfigResponse {
         stack_tab_active_bg_rgb: config.stack_tab_active_bg_rgb,
         stack_tab_max_width: config.stack_tab_max_width,
         stack_tab_font_size: config.stack_tab_font_size,
+        tile_layouts: config.normalized_tile_layouts().to_vec(),
         apps: config.apps.clone(),
     }
 }
@@ -117,6 +120,10 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
         config.stack_tab_active_bg_rgb = new_config.stack_tab_active_bg_rgb;
         config.stack_tab_max_width = new_config.stack_tab_max_width;
         config.stack_tab_font_size = new_config.stack_tab_font_size;
+        if !new_config.tile_layouts.is_empty() {
+            config.tile_layouts = new_config.tile_layouts;
+            config.tile_layouts = config.normalized_tile_layouts().to_vec();
+        }
         config.apps = new_config.apps;
         config::save_config(&config);
     }
@@ -631,9 +638,9 @@ fn apply_tiling_internal_with_options(
         };
         crate::stack_bar::update_stack_bar(app, desktop, Some(stack_state));
 
-        // 5. Focus override window (or active main-window) unless menu is open
+        // 5. Focus override window (or active main-window) unless menu or layout picker is open
         let menu_shown = *state.menu_shown.lock().unwrap();
-        if !menu_shown {
+        if !menu_shown && !crate::layout_picker::is_picker_shown() {
             let focus_raw = focus_override.unwrap_or(active_info.hwnd);
             unsafe {
                 let focus_hwnd: HWND = std::mem::transmute(focus_raw);
@@ -668,7 +675,7 @@ fn apply_tiling_internal_with_options(
         // Skip if the menu is currently shown to avoid stealing focus and
         // triggering the menu's focus-loss close logic.
         let menu_shown = *state.menu_shown.lock().unwrap();
-        if n > 0 && !menu_shown {
+        if n > 0 && !menu_shown && !crate::layout_picker::is_picker_shown() {
             let focus_raw = focus_override.unwrap_or(ordered[0].hwnd);
             unsafe {
                 let focus_hwnd: HWND = std::mem::transmute(focus_raw);

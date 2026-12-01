@@ -36,14 +36,14 @@
         <button id="tiling-free" class="tiling-btn active" data-mode="free" title="Float mode">
           <span class="icon"><img src="/icons/float.png" alt="Float" /></span>
         </button>
-        <button id="tiling-2w" class="tiling-btn" data-mode="2windows" title="2Win">
-          <span class="icon"><img src="/icons/2Win.png" alt="2Win" /></span>
+        <button id="tiling-2w" class="tiling-btn" data-slot="0" data-mode="lr_left" title="左右2分割（左メイン）（右クリックで変更）">
+          <span class="icon"><img src="/icons/layout_lr_left.png" alt="左右2分割（左メイン）" /></span>
         </button>
-        <button id="tiling-3w" class="tiling-btn" data-mode="3windows" title="3Win">
-          <span class="icon"><img src="/icons/3Win.png" alt="3Win" /></span>
+        <button id="tiling-3w" class="tiling-btn" data-slot="1" data-mode="lr_split_r_main_l" title="左右2分割・右上下（左メイン）（右クリックで変更）">
+          <span class="icon"><img src="/icons/layout_lr_split_r_main_l.png" alt="左右2分割・右上下（左メイン）" /></span>
         </button>
-        <button id="tiling-4w" class="tiling-btn" data-mode="4windows" title="4Win">
-          <span class="icon"><img src="/icons/4Win.png" alt="4Win" /></span>
+        <button id="tiling-4w" class="tiling-btn" data-slot="2" data-mode="grid4_tl" title="4分割（左上メイン）（右クリックで変更）">
+          <span class="icon"><img src="/icons/layout_grid4_tl.png" alt="4分割（左上メイン）" /></span>
         </button>
       </div>
 
@@ -76,9 +76,9 @@
           <div class="float-label">Tiling</div>
           <div class="float-tiling-btns">
             <button class="float-tiling-btn active" data-mode="free">Free</button>
-            <button class="float-tiling-btn" data-mode="2windows">2Win</button>
-            <button class="float-tiling-btn" data-mode="3windows">3Win</button>
-            <button class="float-tiling-btn" data-mode="4windows">4Win</button>
+            <button class="float-tiling-btn" data-slot="0" data-mode="lr_left">Tile 1</button>
+            <button class="float-tiling-btn" data-slot="1" data-mode="lr_split_r_main_l">Tile 2</button>
+            <button class="float-tiling-btn" data-slot="2" data-mode="grid4_tl">Tile 3</button>
           </div>
         </div>
       </div>
