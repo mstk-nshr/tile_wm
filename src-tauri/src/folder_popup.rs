@@ -39,6 +39,7 @@ pub fn resize_folder_popup(app: tauri::AppHandle, width: i32, height: i32) {
 /// Show the popup for folder `index`. (x, y, w, h) is the folder button's
 /// screen rect in physical pixels; pop_w/pop_h the popup size in physical pixels.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn show_folder_popup(
     app: tauri::AppHandle,
     index: usize,

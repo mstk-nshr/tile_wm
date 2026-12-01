@@ -293,7 +293,7 @@ pub fn sync_window_order(order: &mut Vec<isize>, visible_hwnds: &[isize]) {
 /// When a regular window and a stacked window swap places, `active_stack_override` is set to the
 /// window that moved into the stack so it is brought to the front of the stack immediately.
 pub fn compute_swap_plan(
-    order: &mut Vec<isize>,
+    order: &mut [isize],
     source_hwnd: isize,
     target_hwnd: isize,
     tile_count: usize,

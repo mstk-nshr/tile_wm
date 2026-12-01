@@ -424,14 +424,8 @@ unsafe extern "system" fn hook_callback(
         if !(win && !ctrl && !alt && !shift) {
             return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
         }
-    } else if is_fit_key {
-        if !(ctrl && alt && win) {
-            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
-        }
-    } else {
-        if !(ctrl && alt && win) {
-            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
-        }
+    } else if !(ctrl && alt && win) {
+        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     }
 
     if is_arrow {
