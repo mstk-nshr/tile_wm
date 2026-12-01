@@ -199,6 +199,9 @@ pub fn listen_maximize_events(app_handle: tauri::AppHandle) {
     loop {
         std::thread::sleep(poll_interval);
 
+        // Keep stack tab-bar titles in sync when app windows update their title text
+        crate::stack_bar::refresh_stack_titles(&app_handle);
+
         let stack_bar_hwnd = app_handle
             .get_webview_window("stack_bar")
             .and_then(|w| w.hwnd().ok())

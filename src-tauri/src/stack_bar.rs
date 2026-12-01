@@ -146,7 +146,29 @@ pub fn sync_stack_bar_for_desktop(app: &tauri::AppHandle, desktop: i32) {
         return;
     }
 
-    let stack_opt = state.stack_states.lock().unwrap().get(&desktop).cloned();
+    let hwnds: Vec<isize> = {
+        let stacks = state.stack_states.lock().unwrap();
+        match stacks.get(&desktop) {
+            Some(st) if st.windows.len() >= 2 => st.windows.iter().map(|w| w.hwnd).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let latest: Vec<(isize, String)> = hwnds
+        .into_iter()
+        .filter_map(|h| fetch_window_title(h).map(|t| (h, t)))
+        .collect();
+
+    let stack_opt = {
+        let mut stacks = state.stack_states.lock().unwrap();
+        if let Some(st) = stacks.get_mut(&desktop) {
+            if !latest.is_empty() {
+                apply_title_updates(&mut st.windows, &latest);
+            }
+            Some(st.clone())
+        } else {
+            None
+        }
+    };
     match stack_opt {
         Some(st) if st.windows.len() >= 2 => {
             if let Some(win) = app.get_webview_window("stack_bar") {
@@ -172,6 +194,88 @@ pub fn notify_foreground_changed(app: &tauri::AppHandle, fg_hwnd: isize) {
         if let Some(st) = stacks.get_mut(&desktop) {
             if st.active_hwnd != fg_hwnd && st.windows.iter().any(|w| w.hwnd == fg_hwnd) {
                 st.active_hwnd = fg_hwnd;
+                Some(st.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(st) = updated {
+        if let Some(win) = app.get_webview_window("stack_bar") {
+            let _ = win.emit("stack-updated", &st);
+        }
+    }
+}
+
+/// Read the current title bar text of an external window via `GetWindowTextW`.
+/// Returns `None` if the window is no longer valid or its title is empty/whitespace.
+fn fetch_window_title(hwnd_raw: isize) -> Option<String> {
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            None
+        } else {
+            Some(title)
+        }
+    }
+}
+
+/// Apply updated window titles to `items`. Returns `true` if any item's title changed.
+fn apply_title_updates(items: &mut [StackWindowItem], latest_titles: &[(isize, String)]) -> bool {
+    let mut changed = false;
+    for item in items.iter_mut() {
+        if let Some((_, new_title)) = latest_titles.iter().find(|(h, _)| *h == item.hwnd) {
+            let trimmed = new_title.trim();
+            if !trimmed.is_empty() && item.title != trimmed {
+                item.title = trimmed.to_string();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Poll the live window titles of all stacked windows on the current desktop and
+/// emit `stack-updated` to the tab-bar only when at least one title has changed.
+pub fn refresh_stack_titles(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let desktop = *state.current_desktop.lock().unwrap();
+
+    // Snapshot HWNDs while holding the lock briefly, then query Win32 outside the lock
+    let hwnds: Vec<isize> = {
+        let stacks = state.stack_states.lock().unwrap();
+        match stacks.get(&desktop) {
+            Some(st) if st.windows.len() >= 2 => st.windows.iter().map(|w| w.hwnd).collect(),
+            _ => return,
+        }
+    };
+
+    let latest: Vec<(isize, String)> = hwnds
+        .into_iter()
+        .filter_map(|h| fetch_window_title(h).map(|t| (h, t)))
+        .collect();
+    if latest.is_empty() {
+        return;
+    }
+
+    let updated = {
+        let mut stacks = state.stack_states.lock().unwrap();
+        if let Some(st) = stacks.get_mut(&desktop) {
+            if apply_title_updates(&mut st.windows, &latest) {
                 Some(st.clone())
             } else {
                 None
@@ -261,5 +365,42 @@ pub fn close_stack_window(hwnd: isize) {
     unsafe {
         let win_hwnd = HWND(hwnd as *mut std::ffi::c_void);
         let _ = PostMessageW(win_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_item(hwnd: isize, title: &str) -> StackWindowItem {
+        StackWindowItem {
+            hwnd,
+            title: title.to_string(),
+            process_name: "app.exe".to_string(),
+            icon_base64: None,
+        }
+    }
+
+    #[test]
+    fn apply_title_updates_detects_changes_and_ignores_empty_or_unchanged() {
+        let mut items = vec![make_item(1, "Page A"), make_item(2, "Editor - foo.rs")];
+
+        // Unchanged titles -> returns false
+        assert!(!apply_title_updates(
+            &mut items,
+            &[(1, "Page A".to_string()), (2, "Editor - foo.rs".to_string())]
+        ));
+
+        // Empty / whitespace title -> ignored, preserves existing title
+        assert!(!apply_title_updates(&mut items, &[(1, "   ".to_string())]));
+        assert_eq!(items[0].title, "Page A");
+
+        // Changed title -> updates and returns true
+        assert!(apply_title_updates(
+            &mut items,
+            &[(1, "Page B - Browser".to_string()), (2, "Editor - foo.rs".to_string())]
+        ));
+        assert_eq!(items[0].title, "Page B - Browser");
+        assert_eq!(items[1].title, "Editor - foo.rs");
     }
 }

@@ -53,14 +53,43 @@ async function applyTheme() {
 }
 
 function renderTabs(stackState) {
-  tabBar.innerHTML = "";
   if (!stackState || !Array.isArray(stackState.windows) || stackState.windows.length === 0) {
+    tabBar.innerHTML = "";
     return;
   }
+
+  // If the set & order of tab HWNDs is unchanged, update text/tooltip/active state in-place
+  // to preserve hover state, scroll position, and in-progress clicks.
+  const existingBtns = tabBar.children;
+  const sameOrder =
+    existingBtns.length === stackState.windows.length &&
+    stackState.windows.every(
+      (win, idx) => Number(existingBtns[idx].dataset.hwnd) === win.hwnd
+    );
+
+  if (sameOrder) {
+    stackState.windows.forEach((win, idx) => {
+      const btn = existingBtns[idx];
+      btn.classList.toggle("active", win.hwnd === stackState.active_hwnd);
+      const procLabel = win.process_name
+        ? win.process_name.replace(/\.exe$/i, "")
+        : "";
+      btn.title = procLabel ? `${win.title} (${procLabel})` : win.title;
+      const titleSpan = btn.querySelector(".stack-tab-title");
+      if (titleSpan) {
+        titleSpan.textContent = win.title || procLabel || "Window";
+      }
+    });
+    return;
+  }
+
+  const prevScrollLeft = tabBar.scrollLeft;
+  tabBar.innerHTML = "";
 
   for (const win of stackState.windows) {
     const btn = document.createElement("button");
     btn.className = "stack-tab";
+    btn.dataset.hwnd = String(win.hwnd);
     if (win.hwnd === stackState.active_hwnd) {
       btn.classList.add("active");
     }
@@ -108,6 +137,7 @@ function renderTabs(stackState) {
 
     tabBar.appendChild(btn);
   }
+  tabBar.scrollLeft = prevScrollLeft;
 }
 
 // Allow horizontal scrolling with mouse wheel when there are many tabs
