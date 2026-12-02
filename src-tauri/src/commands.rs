@@ -181,14 +181,8 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
 }
 
 #[tauri::command]
-pub fn get_desktop_apps(
-    state: State<AppState>,
-) -> std::collections::HashMap<i32, Vec<desktop::DesktopApp>> {
-    let config = state.config.lock().unwrap();
-    desktop::get_all_desktops_apps(
-        &config.exclude_processes,
-        &config.effective_exclude_titles(),
-    )
+pub fn get_desktop_apps() -> std::collections::HashMap<i32, Vec<desktop::DesktopApp>> {
+    desktop::get_all_desktops_apps()
 }
 
 #[tauri::command]

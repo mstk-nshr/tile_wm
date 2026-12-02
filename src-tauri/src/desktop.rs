@@ -896,10 +896,16 @@ unsafe extern "system" fn enum_all_windows_callback(hwnd: HWND, lparam: LPARAM) 
     TRUE
 }
 
-pub fn get_all_desktops_apps(
-    exclude_processes: &[String],
-    exclude_titles: &[String],
-) -> std::collections::HashMap<i32, Vec<DesktopApp>> {
+/// Returns true if a window should always be hidden from the per-desktop icon list.
+/// User-configured `exclude_processes` and `exclude_titles` only apply to auto-tiling
+/// and must not hide windows from the per-desktop taskbar icon list.
+pub fn is_desktop_app_list_excluded(process_name: &str, title: &str) -> bool {
+    process_name.eq_ignore_ascii_case("tile_wm.exe")
+        || process_name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+        || title.contains("PopupHost")
+}
+
+pub fn get_all_desktops_apps() -> std::collections::HashMap<i32, Vec<DesktopApp>> {
     let mut map: std::collections::HashMap<i32, Vec<DesktopApp>> = std::collections::HashMap::new();
 
     let mut windows: Vec<(HWND, String, String, String)> = Vec::new();
@@ -911,10 +917,7 @@ pub fn get_all_desktops_apps(
     }
 
     for (hwnd, title, process_name, process_path) in windows {
-        if exclude_processes.iter().any(|p| process_name.contains(p))
-            || exclude_titles.iter().any(|t| title.contains(t))
-            || process_name == "ApplicationFrameHost.exe"
-        {
+        if is_desktop_app_list_excluded(&process_name, &title) {
             continue;
         }
 
@@ -1133,5 +1136,23 @@ pub fn capture_screen_thumbnail(target_width: i32) -> Result<ThumbnailData, Stri
             height: target_height,
             rgba: dst_rgba,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_app_list_only_excludes_internal_hosts_not_user_excludes() {
+        assert!(is_desktop_app_list_excluded("tile_wm.exe", "tile_wm"));
+        assert!(is_desktop_app_list_excluded("TILE_WM.EXE", "tile_wm"));
+        assert!(is_desktop_app_list_excluded("ApplicationFrameHost.exe", "Settings"));
+        assert!(is_desktop_app_list_excluded("ShellExperienceHost.exe", "PopupHost"));
+
+        // Windows matching user exclude_processes / exclude_titles must still appear
+        assert!(!is_desktop_app_list_excluded("AutoHotkeyUX.exe", "My Script"));
+        assert!(!is_desktop_app_list_excluded("explorer.exe", "foo.txt のプロパティ"));
+        assert!(!is_desktop_app_list_excluded("charmap.exe", "文字コード表"));
     }
 }
