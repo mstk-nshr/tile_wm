@@ -445,6 +445,36 @@ pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
     apply_tiling_internal_with_options(app, None, None)
 }
 
+/// Core tiling logic that activates & focuses `target_hwnd` (e.g. a newly launched app).
+/// If `target_hwnd` is placed in the main-window stack, it becomes the active (topmost)
+/// stacked window instead of being tucked behind the previous main window.
+pub fn apply_tiling_internal_with_focus(
+    app: &tauri::AppHandle,
+    target_hwnd: Option<isize>,
+) -> bool {
+    apply_tiling_internal_with_options(app, target_hwnd, target_hwnd)
+}
+
+/// Pure helper: choose which window in the main-window stack should be active (topmost).
+/// Priority: explicit override (if in stack) > previous active (if in stack) > main slot (first).
+pub fn choose_active_stack_hwnd(
+    stack_hwnds: &[isize],
+    active_stack_override: Option<isize>,
+    prev_active: Option<isize>,
+) -> Option<isize> {
+    if let Some(ov) = active_stack_override {
+        if stack_hwnds.contains(&ov) {
+            return Some(ov);
+        }
+    }
+    if let Some(prev) = prev_active {
+        if stack_hwnds.contains(&prev) {
+            return Some(prev);
+        }
+    }
+    stack_hwnds.first().copied()
+}
+
 /// Core tiling logic with optional focus and active-stack-window overrides.
 fn apply_tiling_internal_with_options(
     app: &tauri::AppHandle,
@@ -565,17 +595,21 @@ fn apply_tiling_internal_with_options(
             stack_windows_info.push(*window_info);
         }
 
-        // Choose active stacked window: explicit override > previous active > main_info
-        let prev_active = active_stack_override.or_else(|| {
-            state
-                .stack_states
-                .lock()
-                .unwrap()
-                .get(&desktop)
-                .map(|s| s.active_hwnd)
-        });
-        let active_info = prev_active
-            .and_then(|prev| stack_windows_info.iter().copied().find(|w| w.hwnd == prev))
+        // Choose active stacked window: explicit override (if in stack) > previous active > main_info
+        let prev_active = state
+            .stack_states
+            .lock()
+            .unwrap()
+            .get(&desktop)
+            .map(|s| s.active_hwnd);
+        let stack_hwnds: Vec<isize> = stack_windows_info.iter().map(|w| w.hwnd).collect();
+        let active_hwnd_raw =
+            choose_active_stack_hwnd(&stack_hwnds, active_stack_override, prev_active)
+                .unwrap_or(main_info.hwnd);
+        let active_info = stack_windows_info
+            .iter()
+            .copied()
+            .find(|w| w.hwnd == active_hwnd_raw)
             .unwrap_or(main_info);
 
         let active_hwnd: HWND = unsafe { std::mem::transmute(active_info.hwnd) };
@@ -644,6 +678,7 @@ fn apply_tiling_internal_with_options(
             let focus_raw = focus_override.unwrap_or(active_info.hwnd);
             unsafe {
                 let focus_hwnd: HWND = std::mem::transmute(focus_raw);
+                let _ = BringWindowToTop(focus_hwnd);
                 let _ = SetForegroundWindow(focus_hwnd);
             }
         }
@@ -679,6 +714,7 @@ fn apply_tiling_internal_with_options(
             let focus_raw = focus_override.unwrap_or(ordered[0].hwnd);
             unsafe {
                 let focus_hwnd: HWND = std::mem::transmute(focus_raw);
+                let _ = BringWindowToTop(focus_hwnd);
                 let _ = SetForegroundWindow(focus_hwnd);
             }
         }
@@ -1342,5 +1378,23 @@ mod tests {
         let res2 = compute_swap_plan(&mut order, 10, 20, 2, true);
         assert_eq!(res2, Some(Some(10)));
         assert_eq!(order, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn choose_active_stack_hwnd_prioritizes_newly_added_override() {
+        // Stack has main=10, older stacked=30, newly launched=40
+        let stack = vec![10, 30, 40];
+
+        // Newly launched window (40) is in stack -> becomes active over prev_active (30)
+        assert_eq!(choose_active_stack_hwnd(&stack, Some(40), Some(30)), Some(40));
+
+        // Override is NOT in stack (e.g. landed in a sub-tile 20) -> preserves prev_active (30)
+        assert_eq!(choose_active_stack_hwnd(&stack, Some(20), Some(30)), Some(30));
+
+        // No override -> preserves prev_active (30)
+        assert_eq!(choose_active_stack_hwnd(&stack, None, Some(30)), Some(30));
+
+        // Prev active closed -> falls back to main (10)
+        assert_eq!(choose_active_stack_hwnd(&stack, None, Some(99)), Some(10));
     }
 }

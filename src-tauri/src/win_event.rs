@@ -47,6 +47,8 @@ pub fn listen_window_events(app_handle: tauri::AppHandle) {
 
 fn run_poll_loop() {
     let mut known_hwnds: HashSet<isize> = HashSet::new();
+    let mut last_desktop: Option<i32> = None;
+    let mut pending_added: Vec<isize> = Vec::new();
     let mut last_change: Option<Instant> = None;
     let poll_interval = Duration::from_millis(500);
     // Wait this long after the last change before applying tiling
@@ -57,6 +59,7 @@ fn run_poll_loop() {
     if let Some(guard) = APP_HANDLE.get() {
         let app_handle = guard.lock().unwrap().clone();
         let state = app_handle.state::<crate::AppState>();
+        last_desktop = Some(*state.current_desktop.lock().unwrap());
         if let Some(current) = snapshot_hwnds(&state) {
             known_hwnds = current;
         }
@@ -75,6 +78,9 @@ fn run_poll_loop() {
         // Check if we are in a tiling mode
         let state = app_handle.state::<crate::AppState>();
         let desktop = *state.current_desktop.lock().unwrap();
+        let desktop_changed = last_desktop != Some(desktop);
+        last_desktop = Some(desktop);
+
         let mode = state
             .tiling_modes
             .lock()
@@ -88,6 +94,7 @@ fn run_poll_loop() {
             if let Some(current) = snapshot_hwnds(&state) {
                 known_hwnds = current;
             }
+            pending_added.clear();
             last_change = None;
             continue;
         }
@@ -97,6 +104,11 @@ fn run_poll_loop() {
             Some(c) => c,
             None => continue,
         };
+
+        if desktop_changed {
+            // Switched to another virtual desktop: don't treat its existing windows as newly launched
+            pending_added.clear();
+        }
 
         // Detect changes
         let added: Vec<_> = current.difference(&known_hwnds).copied().collect();
@@ -108,12 +120,20 @@ fn run_poll_loop() {
                     "[tile_wm] win_event: {} new window(s) detected, scheduling tile",
                     added.len()
                 );
+                if !desktop_changed {
+                    for &h in &added {
+                        if !pending_added.contains(&h) {
+                            pending_added.push(h);
+                        }
+                    }
+                }
             }
             if !removed.is_empty() {
                 println!(
                     "[tile_wm] win_event: {} window(s) removed, scheduling tile",
                     removed.len()
                 );
+                pending_added.retain(|h| current.contains(h));
             }
             known_hwnds = current;
             last_change = Some(Instant::now());
@@ -122,12 +142,37 @@ fn run_poll_loop() {
         // Apply tiling after the settle period (defer while user is dragging a window)
         if let Some(changed_at) = last_change {
             if changed_at.elapsed() >= settle_time && !is_drag_in_progress(&state) {
-                println!("[tile_wm] win_event: applying tiling (mode={:?})", mode);
-                commands::apply_tiling_internal(&app_handle);
+                let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+                let focus_target =
+                    select_newly_added_target(&pending_added, &known_hwnds, fg_hwnd);
+                println!(
+                    "[tile_wm] win_event: applying tiling (mode={:?}, focus_target={:?})",
+                    mode, focus_target
+                );
+                commands::apply_tiling_internal_with_focus(&app_handle, focus_target);
+                pending_added.clear();
                 last_change = None;
             }
         }
     }
+}
+
+/// Pure helper: choose which newly added window should be activated/focused when tiling settles.
+/// Prefers the current foreground window if it is among the newly added windows, otherwise
+/// picks the most recently added window that is still present.
+pub fn select_newly_added_target(
+    pending_added: &[isize],
+    current_hwnds: &HashSet<isize>,
+    foreground_hwnd: isize,
+) -> Option<isize> {
+    if pending_added.contains(&foreground_hwnd) && current_hwnds.contains(&foreground_hwnd) {
+        return Some(foreground_hwnd);
+    }
+    pending_added
+        .iter()
+        .rev()
+        .copied()
+        .find(|h| current_hwnds.contains(h))
 }
 
 fn is_drag_in_progress(state: &crate::AppState) -> bool {
@@ -961,5 +1006,25 @@ mod tests {
             resolve_drop_target(30, (300, 400), &windows, Some(&stack)),
             None
         );
+    }
+
+    #[test]
+    fn select_newly_added_target_prefers_foreground_else_latest_surviving() {
+        let current: HashSet<isize> = [10, 20, 30, 40].into_iter().collect();
+
+        // Single newly added window -> selected even if not currently foreground
+        assert_eq!(select_newly_added_target(&[40], &current, 10), Some(40));
+
+        // Multiple newly added windows, foreground is one of them -> prefers foreground (30)
+        assert_eq!(select_newly_added_target(&[30, 40], &current, 30), Some(30));
+
+        // Multiple newly added windows, foreground is an older window -> picks latest added (40)
+        assert_eq!(select_newly_added_target(&[30, 40], &current, 10), Some(40));
+
+        // Latest added window already closed (50 not in current) -> falls back to surviving (30)
+        assert_eq!(select_newly_added_target(&[30, 50], &current, 10), Some(30));
+
+        // No newly added windows -> None
+        assert_eq!(select_newly_added_target(&[], &current, 10), None);
     }
 }
