@@ -230,6 +230,7 @@ pub fn listen_desktop_switch(app_handle: tauri::AppHandle, initial_desktop: i32)
                 *desktop = current;
             }
             crate::stack_bar::sync_stack_bar_for_desktop(&app_handle, current);
+            crate::spacing_resize::sync_spacings_for_desktop(&app_handle, current);
             let _ = app_handle.emit("desktop-changed", current);
         }
     }

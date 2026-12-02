@@ -5,6 +5,7 @@ mod desktop;
 mod folder_popup;
 mod hotkey;
 mod layout_picker;
+mod spacing_resize;
 mod stack_bar;
 pub mod tiling;
 mod win_event;
@@ -21,6 +22,8 @@ pub struct AppState {
     pub tiling_modes: Mutex<HashMap<i32, tiling::TilingMode>>,
     /// Per-desktop ordered list of tiled window HWNDs (index 0 = main, 1..n = sub, n.. = stacked).
     pub window_orders: Mutex<HashMap<i32, Vec<isize>>>,
+    /// Per-desktop active tile regions (including transient drag-resized boundaries).
+    pub active_tiles: Mutex<HashMap<i32, tiling::ActiveTileLayout>>,
     /// True while the user is actively dragging a window's titlebar.
     pub is_dragging: AtomicBool,
     pub float_window_pos: Mutex<(i32, i32)>,
@@ -106,6 +109,7 @@ pub fn run() {
             current_desktop: Mutex::new(initial_desktop),
             tiling_modes: Mutex::new(HashMap::new()),
             window_orders: Mutex::new(HashMap::new()),
+            active_tiles: Mutex::new(HashMap::new()),
             is_dragging: AtomicBool::new(false),
             float_window_pos: Mutex::new(float_pos),
             desktop_thumbnails: Mutex::new(HashMap::new()),
@@ -157,6 +161,12 @@ pub fn run() {
             let app_handle_drag = app.handle().clone();
             std::thread::spawn(move || {
                 win_event::listen_drag_swap_events(app_handle_drag);
+            });
+
+            // Start inner-spacing drag-resize monitor (active in non-float tiling modes)
+            let app_handle_spacing = app.handle().clone();
+            std::thread::spawn(move || {
+                spacing_resize::listen_spacing_drag_events(app_handle_spacing);
             });
 
             Ok(())

@@ -176,6 +176,9 @@ pub fn select_newly_added_target(
 }
 
 fn is_drag_in_progress(state: &crate::AppState) -> bool {
+    if crate::spacing_resize::is_dragging() {
+        return true;
+    }
     if !state.is_dragging.load(Ordering::Relaxed) {
         return false;
     }

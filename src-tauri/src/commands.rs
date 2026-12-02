@@ -89,9 +89,18 @@ pub fn get_config(state: State<AppState>) -> ConfigResponse {
 #[tauri::command]
 pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: ConfigResponse) {
     let old_bar_height;
+    let layout_params_changed;
     {
         let mut config = state.config.lock().unwrap();
         old_bar_height = config.bar_height;
+        layout_params_changed = config.split_ratio_x != new_config.split_ratio_x
+            || config.split_ratio_y != new_config.split_ratio_y
+            || config.flip_main != new_config.flip_main
+            || config.top_spacing != new_config.top_spacing
+            || config.bottom_spacing != new_config.bottom_spacing
+            || config.left_spacing != new_config.left_spacing
+            || config.right_spacing != new_config.right_spacing
+            || config.inner_spacing != new_config.inner_spacing;
         config.bar_height = new_config.bar_height;
         config.split_ratio_x = new_config.split_ratio_x;
         config.split_ratio_y = new_config.split_ratio_y;
@@ -126,6 +135,12 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
         }
         config.apps = new_config.apps;
         config::save_config(&config);
+    }
+
+    if layout_params_changed {
+        state.active_tiles.lock().unwrap().clear();
+        let desktop = *state.current_desktop.lock().unwrap();
+        crate::spacing_resize::sync_spacings_for_desktop(&app, desktop);
     }
 
     if let Some(sb) = app.get_webview_window("stack_bar") {
@@ -229,6 +244,7 @@ pub fn switch_desktop(number: i32, state: State<AppState>, app: tauri::AppHandle
 
     *state.current_desktop.lock().unwrap() = number;
     crate::stack_bar::sync_stack_bar_for_desktop(&app, number);
+    crate::spacing_resize::sync_spacings_for_desktop(&app, number);
     true
 }
 
@@ -251,9 +267,11 @@ pub fn set_tiling_mode(state: State<AppState>, app: tauri::AppHandle, mode: Stri
         serde_json::from_str(&mode).unwrap_or(tiling::TilingMode::Free);
     let desktop = *state.current_desktop.lock().unwrap();
     state.tiling_modes.lock().unwrap().insert(desktop, new_mode);
+    state.active_tiles.lock().unwrap().remove(&desktop);
     if new_mode == tiling::TilingMode::Free {
         state.window_orders.lock().unwrap().remove(&desktop);
         crate::stack_bar::update_stack_bar(&app, desktop, None);
+        crate::spacing_resize::clear_spacings();
     } else {
         state.stack_states.lock().unwrap().remove(&desktop);
     }
@@ -431,12 +449,80 @@ pub fn swap_windows_internal(
         source_hwnd, target_hwnd, active_stack_override
     );
 
-    apply_tiling_internal_with_options(app, Some(source_hwnd), active_stack_override)
+    apply_tiling_internal_with_options(
+        app,
+        FocusBehavior::FocusTarget(source_hwnd),
+        active_stack_override,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusBehavior {
+    FocusDefault,
+    FocusTarget(isize),
+    PreserveFocus,
+}
+
+/// Apply a completed inner-spacing drag resize to the current desktop's tile layout
+/// and reposition all affected tiled windows (including stack_bar / stacked windows)
+/// without stealing foreground focus.
+pub fn apply_spacing_resize(
+    app: &tauri::AppHandle,
+    expected_desktop: i32,
+    expected_mode: tiling::TilingMode,
+    divider: &tiling::SpacingDivider,
+    delta: i32,
+) -> bool {
+    if delta == 0 {
+        return false;
+    }
+
+    let state = app.state::<AppState>();
+    let desktop = *state.current_desktop.lock().unwrap();
+    if desktop != expected_desktop {
+        return false;
+    }
+    let mode = state
+        .tiling_modes
+        .lock()
+        .unwrap()
+        .get(&desktop)
+        .copied()
+        .unwrap_or(tiling::TilingMode::Free);
+    if mode != expected_mode || mode == tiling::TilingMode::Free {
+        return false;
+    }
+
+    let updated = {
+        let mut active_map = state.active_tiles.lock().unwrap();
+        match active_map.get_mut(&desktop) {
+            Some(layout) if layout.mode == mode => {
+                if tiling::apply_spacing_delta(&mut layout.tiles, divider, delta) {
+                    layout.customized = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+
+    if !updated {
+        return false;
+    }
+
+    println!(
+        "[tile_wm] spacing_resize: desktop={}, mode={:?}, axis={:?}, delta={}",
+        desktop, mode, divider.axis, delta
+    );
+
+    apply_tiling_internal_with_options(app, FocusBehavior::PreserveFocus, None)
 }
 
 /// Core tiling logic callable from both the command and background threads.
 pub fn apply_tiling_internal(app: &tauri::AppHandle) -> bool {
-    apply_tiling_internal_with_options(app, None, None)
+    apply_tiling_internal_with_options(app, FocusBehavior::FocusDefault, None)
 }
 
 /// Core tiling logic that activates & focuses `target_hwnd` (e.g. a newly launched app).
@@ -446,7 +532,11 @@ pub fn apply_tiling_internal_with_focus(
     app: &tauri::AppHandle,
     target_hwnd: Option<isize>,
 ) -> bool {
-    apply_tiling_internal_with_options(app, target_hwnd, target_hwnd)
+    let focus = match target_hwnd {
+        Some(h) => FocusBehavior::FocusTarget(h),
+        None => FocusBehavior::FocusDefault,
+    };
+    apply_tiling_internal_with_options(app, focus, target_hwnd)
 }
 
 /// Pure helper: choose which window in the main-window stack should be active (topmost).
@@ -472,7 +562,7 @@ pub fn choose_active_stack_hwnd(
 /// Core tiling logic with optional focus and active-stack-window overrides.
 fn apply_tiling_internal_with_options(
     app: &tauri::AppHandle,
-    focus_override: Option<isize>,
+    focus_behavior: FocusBehavior,
     active_stack_override: Option<isize>,
 ) -> bool {
     let state = app.state::<AppState>();
@@ -485,7 +575,9 @@ fn apply_tiling_internal_with_options(
         .copied()
         .unwrap_or(tiling::TilingMode::Free);
     if mode == tiling::TilingMode::Free {
+        state.active_tiles.lock().unwrap().remove(&desktop);
         crate::stack_bar::update_stack_bar(app, desktop, None);
+        crate::spacing_resize::clear_spacings();
         return false;
     }
     let config = state.config.lock().unwrap().clone();
@@ -515,7 +607,9 @@ fn apply_tiling_internal_with_options(
         .collect();
 
     if ordered.is_empty() {
+        state.active_tiles.lock().unwrap().remove(&desktop);
         crate::stack_bar::update_stack_bar(app, desktop, None);
+        crate::spacing_resize::clear_spacings();
         return false;
     }
 
@@ -538,10 +632,32 @@ fn apply_tiling_internal_with_options(
         inner_spacing: config.inner_spacing,
     };
 
-    let tiles = tiling::calculate_tiles(mode, config_tiling, ordered.len());
+    let base_tiles = tiling::calculate_tiles(mode, config_tiling, ordered.len());
+    let (tiles, customized) = {
+        let mut active_map = state.active_tiles.lock().unwrap();
+        let (resolved_tiles, is_custom) = match active_map.get(&desktop) {
+            Some(prev)
+                if prev.customized && prev.mode == mode && prev.tiles.len() == base_tiles.len() =>
+            {
+                (prev.tiles.clone(), true)
+            }
+            _ => (base_tiles, false),
+        };
+        active_map.insert(
+            desktop,
+            tiling::ActiveTileLayout {
+                mode,
+                tiles: resolved_tiles.clone(),
+                customized: is_custom,
+            },
+        );
+        (resolved_tiles, is_custom)
+    };
+    let _ = customized;
 
     let n = tiles.len().min(ordered.len());
     let has_stack = config.stack_enabled && ordered.len() > tiles.len() && !tiles.is_empty();
+    let preserve_z = focus_behavior == FocusBehavior::PreserveFocus;
 
     if has_stack {
         let scale = app
@@ -568,6 +684,11 @@ fn apply_tiling_internal_with_options(
                 if window_info.is_minimized {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
+                let flags = if preserve_z {
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                } else {
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW
+                };
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -575,7 +696,7 @@ fn apply_tiling_internal_with_options(
                     tile.y,
                     tile.width,
                     tile.height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    flags,
                 );
             }
         }
@@ -611,6 +732,11 @@ fn apply_tiling_internal_with_options(
             if active_info.is_minimized {
                 let _ = ShowWindow(active_hwnd, SW_RESTORE);
             }
+            let flags = if preserve_z {
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
+            } else {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            };
             let _ = SetWindowPos(
                 active_hwnd,
                 HWND_TOP,
@@ -618,7 +744,7 @@ fn apply_tiling_internal_with_options(
                 main_rect.1,
                 main_rect.2,
                 main_rect.3,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                flags,
             );
         }
 
@@ -666,10 +792,14 @@ fn apply_tiling_internal_with_options(
         };
         crate::stack_bar::update_stack_bar(app, desktop, Some(stack_state));
 
-        // 5. Focus override window (or active main-window) unless menu or layout picker is open
+        // 5. Focus override window (or active main-window) unless preserving focus or popup is open
         let menu_shown = *state.menu_shown.lock().unwrap();
-        if !menu_shown && !crate::layout_picker::is_picker_shown() {
-            let focus_raw = focus_override.unwrap_or(active_info.hwnd);
+        if !preserve_z && !menu_shown && !crate::layout_picker::is_picker_shown() {
+            let focus_raw = match focus_behavior {
+                FocusBehavior::FocusTarget(h) => h,
+                FocusBehavior::FocusDefault => active_info.hwnd,
+                FocusBehavior::PreserveFocus => unreachable!(),
+            };
             unsafe {
                 let focus_hwnd: HWND = std::mem::transmute(focus_raw);
                 let _ = BringWindowToTop(focus_hwnd);
@@ -687,6 +817,11 @@ fn apply_tiling_internal_with_options(
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
 
+                let flags = if preserve_z {
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                } else {
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW
+                };
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -694,18 +829,21 @@ fn apply_tiling_internal_with_options(
                     tile.y,
                     tile.width,
                     tile.height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    flags,
                 );
             }
         }
 
         // Move focus to the override window (or first tiled window) so the user can
         // immediately interact with it, instead of keeping tile_wm as the active window.
-        // Skip if the menu is currently shown to avoid stealing focus and
-        // triggering the menu's focus-loss close logic.
+        // Skip if preserving focus (spacing drag-resize) or if a popup is open.
         let menu_shown = *state.menu_shown.lock().unwrap();
-        if n > 0 && !menu_shown && !crate::layout_picker::is_picker_shown() {
-            let focus_raw = focus_override.unwrap_or(ordered[0].hwnd);
+        if n > 0 && !preserve_z && !menu_shown && !crate::layout_picker::is_picker_shown() {
+            let focus_raw = match focus_behavior {
+                FocusBehavior::FocusTarget(h) => h,
+                FocusBehavior::FocusDefault => ordered[0].hwnd,
+                FocusBehavior::PreserveFocus => unreachable!(),
+            };
             unsafe {
                 let focus_hwnd: HWND = std::mem::transmute(focus_raw);
                 let _ = BringWindowToTop(focus_hwnd);
@@ -715,6 +853,8 @@ fn apply_tiling_internal_with_options(
 
         crate::stack_bar::update_stack_bar(app, desktop, None);
     }
+
+    crate::spacing_resize::sync_spacings_for_desktop(app, desktop);
 
     true
 }

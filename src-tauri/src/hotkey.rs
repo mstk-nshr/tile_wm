@@ -403,6 +403,11 @@ unsafe extern "system" fn hook_callback(
 
     let kb = &*(lparam.0 as *const KbdLlHookStruct);
 
+    // Cancel active inner-spacing drag-resize on Esc
+    if kb.vk_code as u16 == VK_ESCAPE.0 && crate::spacing_resize::cancel_active_drag() {
+        return LRESULT(1);
+    }
+
     // 目的のキーか確認
     let target_vk = kb.vk_code as u16;
     let is_arrow = target_vk == VK_LEFT.0 || target_vk == VK_RIGHT.0 || target_vk == VK_UP.0 || target_vk == VK_DOWN.0;
@@ -727,6 +732,7 @@ fn fire_move(direction: i32, target_hwnd: HWND) {
                 *c = new_val;
                 drop(c);
                 crate::stack_bar::sync_stack_bar_for_desktop(&handle, new_val);
+                crate::spacing_resize::sync_spacings_for_desktop(&handle, new_val);
                 println!("[tile_wm] desktop-changed: {}", new_val);
                 let _ = handle.emit("desktop-changed", new_val);
             }

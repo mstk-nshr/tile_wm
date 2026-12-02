@@ -121,6 +121,342 @@ pub struct TileRegion {
     pub height: i32,
 }
 
+/// Active (and possibly drag-resized) tile layout stored per virtual desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTileLayout {
+    pub mode: TilingMode,
+    pub tiles: Vec<TileRegion>,
+    /// True when the user has manually adjusted tile boundaries by dragging an inner-spacing divider.
+    pub customized: bool,
+}
+
+/// Axis of an inner-spacing divider between tiled windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpacingAxis {
+    /// Vertical strip between left and right tiles (dragged horizontally).
+    Vertical,
+    /// Horizontal strip between top and bottom tiles (dragged vertically).
+    Horizontal,
+}
+
+/// Draggable inner-spacing strip separating two groups of adjacent tiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpacingDivider {
+    pub axis: SpacingAxis,
+    /// Physical pixel bounds of the inner-spacing rectangle.
+    pub rect: TileRegion,
+    /// Tile indices whose right edge (Vertical) or bottom edge (Horizontal) borders this divider.
+    pub before_indices: Vec<usize>,
+    /// Tile indices whose left edge (Vertical) or top edge (Horizontal) borders this divider.
+    pub after_indices: Vec<usize>,
+}
+
+/// Minimum allowed width (px) for a resized tile.
+pub const MIN_TILE_WIDTH: i32 = 160;
+
+impl TilingMode {
+    /// Returns `(merge_collinear_vertical, merge_collinear_horizontal)` for spacing detection.
+    /// - Grid4 merges both aligned vertical and horizontal lines across the grid.
+    /// - 3-column layouts merge vertical column boundaries across split rows, while keeping
+    ///   horizontal splits inside each column independent.
+    pub fn spacing_merge_flags(&self) -> (bool, bool) {
+        match self {
+            Self::Col3SplitR
+            | Self::Col3SplitC
+            | Self::Col3SplitL
+            | Self::Col3SplitCr
+            | Self::Col3SplitCl
+            | Self::Col3SplitLr => (true, false),
+            _ => (true, true),
+        }
+    }
+}
+
+/// Compute all draggable inner-spacing dividers for the current `tiles` in `mode`.
+pub fn compute_spacings(
+    mode: TilingMode,
+    tiles: &[TileRegion],
+    inner_spacing: i32,
+) -> Vec<SpacingDivider> {
+    if mode == TilingMode::Free || inner_spacing <= 0 || tiles.len() < 2 {
+        return Vec::new();
+    }
+
+    let (merge_v, merge_h) = mode.spacing_merge_flags();
+    let mut dividers = Vec::new();
+    dividers.extend(find_axis_dividers(
+        tiles,
+        inner_spacing,
+        SpacingAxis::Vertical,
+        merge_v,
+    ));
+    dividers.extend(find_axis_dividers(
+        tiles,
+        inner_spacing,
+        SpacingAxis::Horizontal,
+        merge_h,
+    ));
+    dividers
+}
+
+fn find_axis_dividers(
+    tiles: &[TileRegion],
+    sp: i32,
+    axis: SpacingAxis,
+    merge_collinear: bool,
+) -> Vec<SpacingDivider> {
+    let primary_start = |t: &TileRegion| match axis {
+        SpacingAxis::Vertical => t.x,
+        SpacingAxis::Horizontal => t.y,
+    };
+    let primary_end = |t: &TileRegion| match axis {
+        SpacingAxis::Vertical => t.x + t.width,
+        SpacingAxis::Horizontal => t.y + t.height,
+    };
+    let cross_start = |t: &TileRegion| match axis {
+        SpacingAxis::Vertical => t.y,
+        SpacingAxis::Horizontal => t.x,
+    };
+    let cross_end = |t: &TileRegion| match axis {
+        SpacingAxis::Vertical => t.y + t.height,
+        SpacingAxis::Horizontal => t.x + t.width,
+    };
+
+    // Collect sorted unique candidate gap start positions (where a before-tile ends
+    // and an after-tile starts at `gap + sp`).
+    let mut candidate_gaps: Vec<i32> = Vec::new();
+    for (i, a) in tiles.iter().enumerate() {
+        let gap = primary_end(a);
+        let has_opposite = tiles.iter().enumerate().any(|(j, b)| {
+            i != j
+                && primary_start(b) == gap + sp
+                && cross_start(a) < cross_end(b)
+                && cross_start(b) < cross_end(a)
+        });
+        if has_opposite && !candidate_gaps.contains(&gap) {
+            candidate_gaps.push(gap);
+        }
+    }
+    candidate_gaps.sort_unstable();
+
+    let mut result = Vec::new();
+
+    for gap in candidate_gaps {
+        let before_all: Vec<usize> = tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| primary_end(t) == gap)
+            .map(|(i, _)| i)
+            .collect();
+        let after_all: Vec<usize> = tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| primary_start(t) == gap + sp)
+            .map(|(i, _)| i)
+            .collect();
+
+        // Build nodes: (is_before, tile_idx)
+        let mut nodes: Vec<(bool, usize)> = Vec::with_capacity(before_all.len() + after_all.len());
+        for &idx in &before_all {
+            nodes.push((true, idx));
+        }
+        for &idx in &after_all {
+            nodes.push((false, idx));
+        }
+
+        let mut visited = vec![false; nodes.len()];
+        for start in 0..nodes.len() {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            let mut queue = vec![start];
+            let mut comp_before = Vec::new();
+            let mut comp_after = Vec::new();
+
+            while let Some(u) = queue.pop() {
+                let (u_before, u_idx) = nodes[u];
+                if u_before {
+                    comp_before.push(u_idx);
+                } else {
+                    comp_after.push(u_idx);
+                }
+                let u_tile = &tiles[u_idx];
+                let u_c0 = cross_start(u_tile);
+                let u_c1 = cross_end(u_tile);
+
+                for v in 0..nodes.len() {
+                    if visited[v] {
+                        continue;
+                    }
+                    let (v_before, v_idx) = nodes[v];
+                    let v_tile = &tiles[v_idx];
+                    let v_c0 = cross_start(v_tile);
+                    let v_c1 = cross_end(v_tile);
+
+                    let connected = if merge_collinear {
+                        // Connect if intervals overlap or are separated by at most `sp`,
+                        // provided no other tile cuts across the gap strip between them.
+                        let within_bridge = u_c0 <= v_c1 + sp && v_c0 <= u_c1 + sp;
+                        if !within_bridge {
+                            false
+                        } else {
+                            let bridge_lo = u_c1.min(v_c1);
+                            let bridge_hi = u_c0.max(v_c0);
+                            if bridge_lo < bridge_hi {
+                                // Ensure no tile spans across [gap, gap + sp] in the bridge region.
+                                !tiles.iter().any(|other| {
+                                    primary_start(other) < gap + sp
+                                        && primary_end(other) > gap
+                                        && cross_start(other) < bridge_hi
+                                        && cross_end(other) > bridge_lo
+                                })
+                            } else {
+                                true
+                            }
+                        }
+                    } else {
+                        // Strict overlap between opposite sides only.
+                        u_before != v_before && u_c0 < v_c1 && v_c0 < u_c1
+                    };
+
+                    if connected {
+                        visited[v] = true;
+                        queue.push(v);
+                    }
+                }
+            }
+
+            if comp_before.is_empty() || comp_after.is_empty() {
+                continue;
+            }
+
+            comp_before.sort_unstable();
+            comp_after.sort_unstable();
+
+            let mut min_c = i32::MAX;
+            let mut max_c = i32::MIN;
+            for &idx in comp_before.iter().chain(comp_after.iter()) {
+                min_c = min_c.min(cross_start(&tiles[idx]));
+                max_c = max_c.max(cross_end(&tiles[idx]));
+            }
+            if max_c <= min_c {
+                continue;
+            }
+
+            let divider_rect = match axis {
+                SpacingAxis::Vertical => rect(gap, min_c, sp, max_c - min_c),
+                SpacingAxis::Horizontal => rect(min_c, gap, max_c - min_c, sp),
+            };
+
+            result.push(SpacingDivider {
+                axis,
+                rect: divider_rect,
+                before_indices: comp_before,
+                after_indices: comp_after,
+            });
+        }
+    }
+
+    result
+}
+
+/// Compute the inclusive `[min_delta, max_delta]` drag range (in physical pixels) for `divider`
+/// so that every adjacent tile respects its minimum width/height constraints.
+/// `main_min_height` applies to tile index 0 (allows reserving extra room for `stack_bar`).
+pub fn compute_divider_drag_bounds(
+    tiles: &[TileRegion],
+    divider: &SpacingDivider,
+    min_width: i32,
+    min_height: i32,
+    main_min_height: i32,
+) -> (i32, i32) {
+    let min_w = min_width.max(60);
+    let min_h_for = |idx: usize| {
+        if idx == 0 {
+            main_min_height.max(min_height).max(60)
+        } else {
+            min_height.max(60)
+        }
+    };
+
+    let mut min_delta = i32::MIN;
+    let mut max_delta = i32::MAX;
+
+    match divider.axis {
+        SpacingAxis::Vertical => {
+            for &i in &divider.before_indices {
+                if let Some(t) = tiles.get(i) {
+                    min_delta = min_delta.max(min_w - t.width);
+                }
+            }
+            for &j in &divider.after_indices {
+                if let Some(t) = tiles.get(j) {
+                    max_delta = max_delta.min(t.width - min_w);
+                }
+            }
+        }
+        SpacingAxis::Horizontal => {
+            for &i in &divider.before_indices {
+                if let Some(t) = tiles.get(i) {
+                    min_delta = min_delta.max(min_h_for(i) - t.height);
+                }
+            }
+            for &j in &divider.after_indices {
+                if let Some(t) = tiles.get(j) {
+                    max_delta = max_delta.min(t.height - min_h_for(j));
+                }
+            }
+        }
+    }
+
+    let min_delta = if min_delta == i32::MIN { 0 } else { min_delta.min(0) };
+    let max_delta = if max_delta == i32::MAX { 0 } else { max_delta.max(0) };
+    (min_delta, max_delta)
+}
+
+/// Apply a clamped pixel `delta` from dragging `divider` to `tiles` in-place.
+/// Returns `true` if any tile changed.
+pub fn apply_spacing_delta(
+    tiles: &mut [TileRegion],
+    divider: &SpacingDivider,
+    delta: i32,
+) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    let valid_indices = divider
+        .before_indices
+        .iter()
+        .chain(divider.after_indices.iter())
+        .all(|&idx| idx < tiles.len());
+    if !valid_indices {
+        return false;
+    }
+
+    match divider.axis {
+        SpacingAxis::Vertical => {
+            for &i in &divider.before_indices {
+                tiles[i].width += delta;
+            }
+            for &j in &divider.after_indices {
+                tiles[j].x += delta;
+                tiles[j].width -= delta;
+            }
+        }
+        SpacingAxis::Horizontal => {
+            for &i in &divider.before_indices {
+                tiles[i].height += delta;
+            }
+            for &j in &divider.after_indices {
+                tiles[j].y += delta;
+                tiles[j].height -= delta;
+            }
+        }
+    }
+    true
+}
+
 /// Calculate tile regions for a given monitor work area and tiling mode
 pub struct TilingConfig {
     pub monitor_x: i32,
@@ -447,5 +783,156 @@ mod tests {
             TilingMode::from_layout_id("col3_split_lr"),
             Some(TilingMode::Col3SplitLr)
         );
+    }
+
+    #[test]
+    fn compute_spacings_covers_all_16_layouts_with_expected_dividers() {
+        // (mode, expected_vertical_count, expected_horizontal_count)
+        let cases = [
+            (TilingMode::TbTop, 0, 1),
+            (TilingMode::TbBottom, 0, 1),
+            (TilingMode::LrLeft, 1, 0),
+            (TilingMode::LrRight, 1, 0),
+            (TilingMode::LrSplitLMainR, 1, 1),
+            (TilingMode::LrSplitRMainL, 1, 1),
+            (TilingMode::TbSplitTMainB, 1, 1),
+            (TilingMode::TbSplitBMainT, 1, 1),
+            (TilingMode::Grid4Tl, 1, 1),
+            (TilingMode::Grid4Tr, 1, 1),
+            (TilingMode::Col3SplitR, 2, 1),
+            (TilingMode::Col3SplitC, 2, 1),
+            (TilingMode::Col3SplitL, 2, 1),
+            (TilingMode::Col3SplitCr, 2, 2),
+            (TilingMode::Col3SplitCl, 2, 2),
+            (TilingMode::Col3SplitLr, 2, 2),
+        ];
+
+        for (mode, exp_v, exp_h) in cases {
+            let tiles = calculate_tiles(mode, test_cfg(50, 50), 10);
+            let divs = compute_spacings(mode, &tiles, 10);
+            let v_count = divs.iter().filter(|d| d.axis == SpacingAxis::Vertical).count();
+            let h_count = divs.iter().filter(|d| d.axis == SpacingAxis::Horizontal).count();
+            assert_eq!(
+                (v_count, h_count),
+                (exp_v, exp_h),
+                "divider counts for {:?}: {:?}",
+                mode,
+                divs
+            );
+
+            // Dragging every divider by +40px and -40px must preserve non-overlap & work-area bounds
+            for div in &divs {
+                for delta in [40, -40] {
+                    let mut moved = tiles.clone();
+                    let (min_d, max_d) = compute_divider_drag_bounds(&moved, div, 160, 220, 260);
+                    let clamped = delta.clamp(min_d, max_d);
+                    assert!(apply_spacing_delta(&mut moved, div, clamped));
+                    for (i, t) in moved.iter().enumerate() {
+                        assert!(t.width >= 160 && t.height >= 220, "{:?}[{}] too small", mode, i);
+                        assert!(t.x >= 10 && t.x + t.width <= 1910);
+                        assert!(t.y >= 40 && t.y + t.height <= 1070);
+                        for (j, other) in moved.iter().enumerate().skip(i + 1) {
+                            assert!(
+                                !rects_overlap(t, other),
+                                "{:?} tiles {} and {} overlapped after delta {}",
+                                mode,
+                                i,
+                                j,
+                                clamped
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grid4_merges_full_vertical_and_horizontal_lines() {
+        let tiles = calculate_tiles(TilingMode::Grid4Tl, test_cfg(50, 50), 4);
+        let divs = compute_spacings(TilingMode::Grid4Tl, &tiles, 10);
+        assert_eq!(divs.len(), 2);
+
+        let v = divs.iter().find(|d| d.axis == SpacingAxis::Vertical).unwrap();
+        assert_eq!(v.rect.y, 40);
+        assert_eq!(v.rect.height, 1030);
+        assert_eq!(v.rect.width, 10);
+        assert_eq!(v.before_indices, vec![0, 2]);
+        assert_eq!(v.after_indices, vec![1, 3]);
+
+        let h = divs.iter().find(|d| d.axis == SpacingAxis::Horizontal).unwrap();
+        assert_eq!(h.rect.x, 10);
+        assert_eq!(h.rect.width, 1900);
+        assert_eq!(h.rect.height, 10);
+        assert_eq!(h.before_indices, vec![0, 1]);
+        assert_eq!(h.after_indices, vec![2, 3]);
+    }
+
+    #[test]
+    fn col3_split_cr_has_unified_column_dividers_and_independent_horizontal_splits() {
+        let mut tiles = calculate_tiles(TilingMode::Col3SplitCr, test_cfg(50, 50), 5);
+        // Tiles: 0=CT, 1=CB, 2=L, 3=RT, 4=RB
+        let divs = compute_spacings(TilingMode::Col3SplitCr, &tiles, 10);
+
+        let v_divs: Vec<_> = divs.iter().filter(|d| d.axis == SpacingAxis::Vertical).collect();
+        assert_eq!(v_divs.len(), 2);
+        // Left | Center (full height)
+        assert_eq!(v_divs[0].rect.height, 1030);
+        assert_eq!(v_divs[0].before_indices, vec![2]);
+        assert_eq!(v_divs[0].after_indices, vec![0, 1]);
+        // Center | Right (full height)
+        assert_eq!(v_divs[1].rect.height, 1030);
+        assert_eq!(v_divs[1].before_indices, vec![0, 1]);
+        assert_eq!(v_divs[1].after_indices, vec![3, 4]);
+
+        let h_divs: Vec<_> = divs.iter().filter(|d| d.axis == SpacingAxis::Horizontal).collect();
+        assert_eq!(h_divs.len(), 2);
+        // Center horizontal split only affects [0] and [1]
+        let h_center = h_divs.iter().find(|d| d.before_indices == vec![0]).unwrap();
+        assert_eq!(h_center.after_indices, vec![1]);
+        assert_eq!(h_center.rect.x, tiles[0].x);
+        assert_eq!(h_center.rect.width, tiles[0].width);
+        // Right horizontal split only affects [3] and [4]
+        let h_right = h_divs.iter().find(|d| d.before_indices == vec![3]).unwrap();
+        assert_eq!(h_right.after_indices, vec![4]);
+        assert_eq!(h_right.rect.x, tiles[3].x);
+        assert_eq!(h_right.rect.width, tiles[3].width);
+
+        // Drag Center horizontal split down by 80px -> Right column must remain untouched
+        let rt_before = tiles[3].clone();
+        let rb_before = tiles[4].clone();
+        assert!(apply_spacing_delta(&mut tiles, h_center, 80));
+        assert_eq!(tiles[3], rt_before);
+        assert_eq!(tiles[4], rb_before);
+        assert_eq!(tiles[0].height, rt_before.height + 80);
+        assert_eq!(tiles[1].height, rb_before.height - 80);
+
+        // Recomputing spacings after independent horizontal drag still preserves full-height C|R vertical divider
+        let divs_after = compute_spacings(TilingMode::Col3SplitCr, &tiles, 10);
+        let v_after: Vec<_> = divs_after
+            .iter()
+            .filter(|d| d.axis == SpacingAxis::Vertical)
+            .collect();
+        assert_eq!(v_after.len(), 2);
+        assert_eq!(v_after[1].before_indices, vec![0, 1]);
+        assert_eq!(v_after[1].after_indices, vec![3, 4]);
+    }
+
+    #[test]
+    fn drag_bounds_respect_min_dimensions_and_stack_bar_main_height() {
+        let tiles = calculate_tiles(TilingMode::TbTop, test_cfg(50, 50), 2);
+        // work_h = 1030, sp = 10 -> top = 510, bottom = 510
+        let divs = compute_spacings(TilingMode::TbTop, &tiles, 10);
+        assert_eq!(divs.len(), 1);
+
+        // Normal min_height = 220, main_min_height (with 28px stack bar) = 248
+        let (min_d, max_d) = compute_divider_drag_bounds(&tiles, &divs[0], 160, 220, 248);
+        assert_eq!(min_d, 248 - 510);
+        assert_eq!(max_d, 510 - 220);
+
+        // Zero spacing or single window -> no dividers
+        assert!(compute_spacings(TilingMode::LrLeft, &tiles[..1], 10).is_empty());
+        assert!(compute_spacings(TilingMode::LrLeft, &tiles, 0).is_empty());
+        assert!(compute_spacings(TilingMode::Free, &tiles, 10).is_empty());
     }
 }
