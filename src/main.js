@@ -149,6 +149,17 @@ async function init() {
     console.error("tile-layouts-changed listen failed:", e);
   }
 
+  try {
+    await listen("tiling-mode-changed", (event) => {
+      if (typeof event.payload === "string") {
+        currentMode = event.payload;
+        updateTilingUI(currentMode);
+      }
+    });
+  } catch (e) {
+    console.error("tiling-mode-changed listen failed:", e);
+  }
+
   updateDesktopIcons();
   setInterval(updateDesktopIcons, 2000);
 

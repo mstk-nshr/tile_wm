@@ -36,8 +36,8 @@
         "visible": false,
         "focus": false,
         "shadow": false,
-        "width": 200,
-        "height": 320
+        "width": 240,
+        "height": 340
       },
       {
         "title": "tile_wm stack_bar",

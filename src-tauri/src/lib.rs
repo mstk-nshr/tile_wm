@@ -8,6 +8,7 @@ mod layout_picker;
 mod stack_bar;
 pub mod tiling;
 mod win_event;
+mod window_group;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -31,6 +32,8 @@ pub struct AppState {
     /// A monitor thread compares this against its birth generation
     /// to detect stale threads and exit.
     pub menu_generation: Mutex<u64>,
+    /// True while a modal dialog spawned from the menu is open (pauses focus-loss auto-hide).
+    pub menu_dialog_open: AtomicBool,
     /// Per-desktop stacked window state for the main-window tab-bar.
     pub stack_states: Mutex<HashMap<i32, stack_bar::StackState>>,
 }
@@ -109,6 +112,7 @@ pub fn run() {
             snap_states: Mutex::new(HashMap::new()),
             menu_shown: Mutex::new(false),
             menu_generation: Mutex::new(0),
+            menu_dialog_open: AtomicBool::new(false),
             stack_states: Mutex::new(HashMap::new()),
         })
         .setup(move |app| {
@@ -180,6 +184,12 @@ pub fn run() {
             commands::open_help_url,
             commands::show_menu_window,
             commands::hide_menu_window,
+            commands::resize_menu_window,
+            window_group::get_window_groups,
+            window_group::preview_window_group_capture,
+            window_group::register_window_group,
+            window_group::launch_window_group,
+            window_group::confirm_delete_window_group,
             folder_popup::show_folder_popup,
             folder_popup::hide_folder_popup,
             folder_popup::resize_folder_popup,

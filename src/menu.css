@@ -17,6 +17,10 @@ body {
   -webkit-user-select: none;
 }
 
+.hidden {
+  display: none !important;
+}
+
 /* ─── Dropdown Menu (Standalone Window) ─── */
 .dropdown {
   width: 100%;
@@ -28,11 +32,21 @@ body {
   padding: 4px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
   box-sizing: border-box;
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.dropdown::-webkit-scrollbar {
+  width: 5px;
+}
+
+.dropdown::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 3px;
 }
 
 .dropdown-item {
-  padding: 8px 12px;
+  padding: 7px 12px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 12px;
@@ -109,5 +123,155 @@ body {
 
 .close-btn:hover {
   background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+/* ─── Window-Group List ─── */
+.window-groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.window-group-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-left: 20px;
+}
+
+.group-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-shortcut {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: #d8ecff;
+  background: rgba(53, 155, 234, 0.25);
+  border: 1px solid rgba(53, 155, 234, 0.55);
+  border-radius: 4px;
+}
+
+/* ─── Window-Group Registration Panel ─── */
+.register-title {
+  color: #e0e0e0 !important;
+  font-weight: 600;
+}
+
+.register-form {
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.capture-preview {
+  font-size: 11px;
+  color: #b0b0b0;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  padding: 6px 8px;
+  line-height: 1.45;
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.capture-preview-item {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #9dc7ee;
+}
+
+.form-label {
+  font-size: 11px;
+  color: #bbb;
+  margin-top: 2px;
+}
+
+.form-input {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(20, 20, 20, 0.9);
+  color: #fff;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.form-input:focus {
+  border-color: #359bea;
+}
+
+.shortcut-input {
+  width: 84px;
+  text-align: center;
+  text-transform: uppercase;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+}
+
+.register-error {
+  font-size: 11px;
+  color: #ff8a80;
+  line-height: 1.35;
+}
+
+.register-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.btn-primary,
+.btn-secondary {
+  padding: 5px 12px;
+  border-radius: 5px;
+  font-size: 12px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.btn-primary {
+  background: #359bea;
+  color: #fff;
+}
+
+.btn-primary:hover {
+  background: #48a7f0;
+}
+
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ccc;
+}
+
+.btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.15);
   color: #fff;
 }

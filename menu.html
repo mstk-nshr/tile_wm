@@ -8,23 +8,69 @@
   </head>
   <body>
     <div id="menu-dropdown" class="dropdown">
-      <div class="menu-header">
-        <div class="dropdown-item disabled" id="menu-version">tile_wm v1.3.0</div>
-        <button id="close-btn" class="close-btn" title="Close menu">✕</button>
+      <!-- ─── Main Menu View ─── -->
+      <div id="menu-main-view">
+        <div class="menu-header">
+          <div class="dropdown-item disabled" id="menu-version">tile_wm v1.3.0</div>
+          <button id="close-btn" class="close-btn" title="Close menu">✕</button>
+        </div>
+        <div class="dropdown-separator"></div>
+        <div class="slider-container">
+          <div class="slider-label">Split Ratio X: <span id="val-split-x">50</span>%</div>
+          <input type="range" id="slider-split-x" min="10" max="90" value="50" class="dropdown-slider">
+          <div class="slider-label">Split Ratio Y: <span id="val-split-y">50</span>%</div>
+          <input type="range" id="slider-split-y" min="10" max="90" value="50" class="dropdown-slider">
+        </div>
+        <div class="dropdown-separator"></div>
+        <div id="window-groups-section">
+          <div class="dropdown-item" id="menu-register-window-group">📦 window-group登録</div>
+          <div id="window-groups-list" class="window-groups-list"></div>
+        </div>
+        <div class="dropdown-separator"></div>
+        <div class="dropdown-item" id="menu-edit-config">📝 Edit config.toml</div>
+        <div class="dropdown-item" id="menu-help">❓ Help</div>
+        <div class="dropdown-separator"></div>
+        <div class="dropdown-item" id="menu-reload">🔄 Reload</div>
+        <div class="dropdown-item" id="menu-quit">Exit</div>
       </div>
-      <div class="dropdown-separator"></div>
-      <div class="slider-container">
-        <div class="slider-label">Split Ratio X: <span id="val-split-x">50</span>%</div>
-        <input type="range" id="slider-split-x" min="10" max="90" value="50" class="dropdown-slider">
-        <div class="slider-label">Split Ratio Y: <span id="val-split-y">50</span>%</div>
-        <input type="range" id="slider-split-y" min="10" max="90" value="50" class="dropdown-slider">
+
+      <!-- ─── Window-Group Registration Panel ─── -->
+      <div id="register-group-panel" class="register-panel hidden">
+        <div class="menu-header">
+          <div class="dropdown-item disabled register-title">window-group登録</div>
+          <button id="register-close-btn" class="close-btn" title="戻る">✕</button>
+        </div>
+        <div class="dropdown-separator"></div>
+        <div class="register-form">
+          <div id="capture-preview" class="capture-preview">検出中...</div>
+
+          <label class="form-label" for="input-group-name">グループ名</label>
+          <input
+            type="text"
+            id="input-group-name"
+            class="form-input"
+            placeholder="例: Dev"
+            autocomplete="off"
+          />
+
+          <label class="form-label" for="input-group-shortcut">ショートカット (0-9, A-Z)</label>
+          <input
+            type="text"
+            id="input-group-shortcut"
+            class="form-input shortcut-input"
+            maxlength="1"
+            placeholder="0-9 / A-Z"
+            autocomplete="off"
+          />
+
+          <div id="register-error" class="register-error hidden"></div>
+
+          <div class="register-actions">
+            <button type="button" id="btn-cancel-register" class="btn-secondary">キャンセル</button>
+            <button type="button" id="btn-confirm-register" class="btn-primary">登録</button>
+          </div>
+        </div>
       </div>
-      <div class="dropdown-separator"></div>
-      <div class="dropdown-item" id="menu-edit-config">📝 Edit config.toml</div>
-      <div class="dropdown-item" id="menu-help">❓ Help</div>
-      <div class="dropdown-separator"></div>
-      <div class="dropdown-item" id="menu-reload">🔄 Reload</div>
-      <div class="dropdown-item" id="menu-quit">Exit</div>
     </div>
     <script type="module" src="src/menu.js"></script>
   </body>

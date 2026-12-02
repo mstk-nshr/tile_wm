@@ -15,6 +15,28 @@ pub struct AppConfig {
     pub children: Vec<AppConfig>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WindowGroupWindow {
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WindowGroupConfig {
+    pub name: String,
+    #[serde(default)]
+    pub shortcut: String,
+    #[serde(default)]
+    pub windows: Vec<WindowGroupWindow>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -48,6 +70,8 @@ pub struct Config {
     pub stack_tab_font_size: i32,
     pub tile_layouts: Vec<String>,
     pub apps: Vec<AppConfig>,
+    #[serde(default)]
+    pub window_groups: Vec<WindowGroupConfig>,
 }
 
 impl Config {
@@ -115,6 +139,7 @@ impl Default for Config {
                 .map(|s| s.to_string())
                 .collect(),
             apps: vec![],
+            window_groups: vec![],
         }
     }
 }
@@ -215,6 +240,7 @@ pub fn render_config_preserving_comments(existing: &str, config: &Config) -> Str
     set_str_array(root, "tile_layouts", &normalized_layouts);
 
     set_apps(&mut doc, &config.apps);
+    set_window_groups(&mut doc, &config.window_groups);
 
     doc.to_string()
 }
@@ -361,6 +387,89 @@ fn set_apps(doc: &mut Document, apps: &[AppConfig]) {
         aot.push(t);
     }
     doc.as_table_mut().insert("apps", Item::ArrayOfTables(aot));
+}
+
+fn parse_existing_window_groups(doc: &Document) -> Option<Vec<WindowGroupConfig>> {
+    #[derive(Deserialize)]
+    struct GroupsOnly {
+        #[serde(default)]
+        window_groups: Vec<WindowGroupConfig>,
+    }
+    toml::from_str::<GroupsOnly>(&doc.to_string())
+        .ok()
+        .map(|g| g.window_groups)
+}
+
+fn window_group_window_to_table(w: &WindowGroupWindow) -> Table {
+    let mut t = Table::new();
+    t.insert("path", toml_edit::value(w.path.as_str()));
+    let mut args_arr = Array::new();
+    for a in &w.args {
+        args_arr.push(a.as_str());
+    }
+    t.insert("args", toml_edit::value(args_arr));
+    if let Some(ref wd) = w.work_dir {
+        if !wd.is_empty() {
+            t.insert("work_dir", toml_edit::value(wd.as_str()));
+        }
+    }
+    t.insert("x", toml_edit::value(w.x as i64));
+    t.insert("y", toml_edit::value(w.y as i64));
+    t.insert("width", toml_edit::value(w.width as i64));
+    t.insert("height", toml_edit::value(w.height as i64));
+    t
+}
+
+fn window_group_to_table(group: &WindowGroupConfig) -> Table {
+    let mut t = Table::new();
+    t.insert("name", toml_edit::value(group.name.as_str()));
+    if !group.shortcut.is_empty() {
+        t.insert("shortcut", toml_edit::value(group.shortcut.as_str()));
+    }
+    if !group.windows.is_empty() {
+        let mut wins_aot = ArrayOfTables::new();
+        for w in &group.windows {
+            wins_aot.push(window_group_window_to_table(w));
+        }
+        t.insert("windows", Item::ArrayOfTables(wins_aot));
+    } else {
+        t.insert("windows", toml_edit::value(Array::new()));
+    }
+    t
+}
+
+fn set_window_groups(doc: &mut Document, groups: &[WindowGroupConfig]) {
+    if let Some(existing_groups) = parse_existing_window_groups(doc) {
+        if existing_groups == groups {
+            return;
+        }
+    }
+
+    if groups.is_empty() {
+        doc.as_table_mut().remove("window_groups");
+        return;
+    }
+
+    let first_prefix = doc
+        .get("window_groups")
+        .and_then(|item| item.as_array_of_tables())
+        .and_then(|aot| aot.get(0))
+        .and_then(|t| t.decor().prefix().and_then(|p| p.as_str()).map(|s| s.to_string()));
+
+    let mut aot = ArrayOfTables::new();
+    for (idx, group) in groups.iter().enumerate() {
+        let mut t = window_group_to_table(group);
+        if idx == 0 {
+            if let Some(ref prefix) = first_prefix {
+                t.decor_mut().set_prefix(prefix.clone());
+            } else {
+                t.decor_mut().set_prefix("\n");
+            }
+        }
+        aot.push(t);
+    }
+    doc.as_table_mut()
+        .insert("window_groups", Item::ArrayOfTables(aot));
 }
 
 #[cfg(test)]
@@ -528,5 +637,64 @@ args = []
         let empty_out = render_config_preserving_comments(empty_input, &empty_cfg);
         let empty_reparsed: Config = toml::from_str(&empty_out).expect("reparse empty");
         assert!(empty_reparsed.normalized_tile_layouts().is_empty());
+    }
+
+    #[test]
+    fn window_groups_round_trip_and_preserves_comments() {
+        let input = r#"# Header comment
+bar_height = 36
+
+# My apps
+[[apps]]
+path = 'C:\Windows\notepad.exe'
+args = []
+"#;
+        let mut cfg: Config = toml::from_str(input).expect("parse initial");
+        assert!(cfg.window_groups.is_empty());
+
+        cfg.window_groups = vec![WindowGroupConfig {
+            name: "Dev".into(),
+            shortcut: "1".into(),
+            windows: vec![
+                WindowGroupWindow {
+                    path: r"C:\Windows\notepad.exe".into(),
+                    args: vec!["--flag".into(), r"C:\notes\todo.txt".into()],
+                    work_dir: Some(r"C:\notes".into()),
+                    x: 10,
+                    y: 40,
+                    width: 900,
+                    height: 800,
+                },
+                WindowGroupWindow {
+                    path: r"C:\Windows\explorer.exe".into(),
+                    args: vec![r"H:\prj\tile_wm".into()],
+                    work_dir: None,
+                    x: 920,
+                    y: 40,
+                    width: 800,
+                    height: 800,
+                },
+            ],
+        }];
+
+        let out = render_config_preserving_comments(input, &cfg);
+        assert!(out.contains("# Header comment"));
+        assert!(out.contains("# My apps"));
+        assert!(out.contains("[[window_groups]]"));
+        assert!(out.contains("[[window_groups.windows]]"));
+
+        let reparsed: Config = toml::from_str(&out).expect("reparse window_groups");
+        assert_eq!(reparsed.window_groups, cfg.window_groups);
+        assert_eq!(reparsed.apps.len(), 1);
+
+        // Removing all window_groups cleanly removes [[window_groups]] while preserving comments & apps
+        cfg.window_groups.clear();
+        let removed_out = render_config_preserving_comments(&out, &cfg);
+        assert!(removed_out.contains("# Header comment"));
+        assert!(removed_out.contains("# My apps"));
+        assert!(!removed_out.contains("[[window_groups]]"));
+        let removed_reparsed: Config = toml::from_str(&removed_out).expect("reparse after delete");
+        assert!(removed_reparsed.window_groups.is_empty());
+        assert_eq!(removed_reparsed.apps.len(), 1);
     }
 }

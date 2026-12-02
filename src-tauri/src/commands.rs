@@ -9,8 +9,8 @@ use crate::desktop;
 use crate::tiling;
 use crate::AppState;
 
-const MENU_WIDTH: i32 = 200;
-const MENU_HEIGHT: i32 = 320;
+const MENU_WIDTH: i32 = 240;
+const MENU_HEIGHT: i32 = 340;
 const MENU_OFFSET_X: i32 = 20; // メインウィンドウ左端からのオフセット（メニューボタンの位置に合わせる）
 const MENU_OFFSET_Y: i32 = 4; // メインウィンドウ下端からのオフセット
 
@@ -815,21 +815,36 @@ pub async fn show_menu_window(app: tauri::AppHandle) -> Result<(), String> {
         return Err("GetWindowRect failed".into());
     }
 
-    // Position menu below the menu button (left side of the main window)
-    let menu_x = rect.left + MENU_OFFSET_X;
-    let menu_y = rect.bottom + MENU_OFFSET_Y;
+    // Sync window_groups from disk so manual config.toml edits show up immediately
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        crate::window_group::sync_window_groups_from_disk(&state);
+    }
+
+    let scale = main.scale_factor().unwrap_or(1.0);
+    let phys_w = (MENU_WIDTH as f64 * scale).round() as i32;
+    let phys_h = (MENU_HEIGHT as f64 * scale).round() as i32;
+
+    // Position menu below the menu button (clamped within screen bounds)
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let menu_x = (rect.left + MENU_OFFSET_X).min(screen_w - phys_w).max(0);
+    let below_y = rect.bottom + MENU_OFFSET_Y;
+    let menu_y = if below_y + phys_h <= screen_h {
+        below_y
+    } else {
+        (rect.top - phys_h - MENU_OFFSET_Y).max(0)
+    };
 
     // Get or create the menu window
     let menu = if let Some(w) = app.get_webview_window("menu") {
         // Window already exists (created from tauri.conf.json) — resize it
-        w.set_size(tauri::PhysicalSize::new(MENU_WIDTH, MENU_HEIGHT))
+        w.set_size(tauri::PhysicalSize::new(phys_w, phys_h))
             .map_err(|e| format!("set_size: {}", e))?;
         w
     } else {
         tauri::WebviewWindowBuilder::new(&app, "menu", tauri::WebviewUrl::App("menu.html".into()))
             .title("tile_wm menu")
             .inner_size(MENU_WIDTH as f64, MENU_HEIGHT as f64)
-            .min_inner_size(MENU_WIDTH as f64, MENU_HEIGHT as f64)
             .resizable(false)
             .maximizable(false)
             .minimizable(false)
@@ -853,6 +868,9 @@ pub async fn show_menu_window(app: tauri::AppHandle) -> Result<(), String> {
     // Show and focus
     menu.show().map_err(|e| format!("show: {}", e))?;
     menu.set_focus().map_err(|e| format!("set_focus: {}", e))?;
+
+    // Refresh menu contents (sliders + window-groups list) and dynamically resize
+    let _ = menu.eval("window.__refresh && window.__refresh()");
 
     // ─── Focus-loss monitor ─────────────────────────────────────────────
     // Increment generation (invalidates any stale monitor thread)
@@ -899,6 +917,14 @@ pub async fn show_menu_window(app: tauri::AppHandle) -> Result<(), String> {
                 return;
             }
 
+            // Pause focus-loss auto-close while a modal dialog from the menu is open
+            if state
+                .menu_dialog_open
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                continue;
+            }
+
             // Check the foreground window
             let fg_hwnd: isize = unsafe { GetForegroundWindow().0 as isize };
             if fg_hwnd == menu_hwnd_raw {
@@ -914,6 +940,12 @@ pub async fn show_menu_window(app: tauri::AppHandle) -> Result<(), String> {
             }
             // Foreground is some other window → debounce, then hide menu
             std::thread::sleep(Duration::from_millis(100));
+            if state
+                .menu_dialog_open
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                continue;
+            }
             let fg_hwnd2: isize = unsafe { GetForegroundWindow().0 as isize };
             if fg_hwnd2 != menu_hwnd_raw && fg_hwnd2 != main_hwnd_raw {
                 if let Some(s) = app_clone.try_state::<crate::AppState>() {
@@ -940,6 +972,43 @@ pub fn hide_menu_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(menu) = app.get_webview_window("menu") {
         menu.hide().map_err(|e| format!("hide: {}", e))?;
     }
+    Ok(())
+}
+
+/// Resize the menu window to fit its dynamic content (logical pixels), clamping within screen bounds.
+#[tauri::command]
+pub fn resize_menu_window(app: tauri::AppHandle, width: i32, height: i32) -> Result<(), String> {
+    let menu = app
+        .get_webview_window("menu")
+        .ok_or_else(|| "menu window not found".to_string())?;
+    let scale = menu.scale_factor().unwrap_or(1.0);
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+
+    let max_phys_h = (screen_h - 48).max(200);
+    let phys_w = ((width.max(MENU_WIDTH) as f64) * scale).round() as i32;
+    let phys_h = (((height.max(120) as f64) * scale).round() as i32).min(max_phys_h);
+
+    menu.set_size(tauri::PhysicalSize::new(phys_w, phys_h))
+        .map_err(|e| format!("set_size: {}", e))?;
+
+    // Reposition relative to main window so the resized menu never overflows off-screen
+    if let Some(main) = app.get_webview_window("main") {
+        if let Ok(main_hwnd) = main.hwnd() {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(HWND(main_hwnd.0), &mut rect) }.is_ok() {
+                let menu_x = (rect.left + MENU_OFFSET_X).min(screen_w - phys_w).max(0);
+                let below_y = rect.bottom + MENU_OFFSET_Y;
+                let menu_y = if below_y + phys_h <= screen_h {
+                    below_y
+                } else {
+                    (rect.top - phys_h - MENU_OFFSET_Y).max(0)
+                };
+                let _ = menu.set_position(tauri::PhysicalPosition::new(menu_x, menu_y));
+            }
+        }
+    }
+
     Ok(())
 }
 

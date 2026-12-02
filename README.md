@@ -122,9 +122,11 @@ Using a low-level keyboard hook (`WH_KEYBOARD_LL`), the following hotkeys are pr
 
 Clicking the menu button (⋮) at the left end of the taskbar displays a context menu:
 
+- **📦 window-group登録** — Capture all non-minimized windows taller than 300px on the current desktop (executable path, position, size, working directory, and command-line arguments) and save them to `config.toml` with a group name and shortcut key (`0-9`, `A-Z`)
+- **Saved window-groups** — Displays saved group names and shortcuts in the menu; clicking an item or pressing its shortcut key while the menu is open launches all saved apps and restores their remembered positions and sizes (right-click to delete with confirmation dialog)
 - **📝 Edit config.toml** — Open the configuration file in the default editor
 - **❓ Help** — Show version information and a brief usage guide
-- **Close menu** — Close the menu
+- **🔄 Reload** — Reload the application
 - **Exit** — Exit the application
 
 The menu automatically closes when the `Escape` key is pressed or focus is lost.
@@ -206,6 +208,7 @@ It can also be opened directly via the menu's **📝 Edit config.toml**.
 | `left_spacing` | integer | `10` | Left screen margin |
 | `right_spacing` | integer | `10` | Right screen margin |
 | `inner_spacing` | integer | `10` | Inner spacing between windows when tiling |
+| `window_groups` | object array | `[]` | Saved window groups (`name`, `shortcut`, `windows`), where each window entry stores `path`, `args`, `work_dir`, `x`, `y`, `width`, `height` |
 
 > **Supplementary**: Keys in the configuration file should be written in snake_case.
 
