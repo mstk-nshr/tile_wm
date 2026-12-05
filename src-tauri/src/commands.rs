@@ -14,6 +14,10 @@ const MENU_HEIGHT: i32 = 340;
 const MENU_OFFSET_X: i32 = 20; // メインウィンドウ左端からのオフセット（メニューボタンの位置に合わせる）
 const MENU_OFFSET_Y: i32 = 4; // メインウィンドウ下端からのオフセット
 
+fn default_stack_tab_active_accent_rgb() -> [u8; 3] {
+    [128, 212, 178]
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ConfigResponse {
     pub bar_height: i32,
@@ -42,6 +46,8 @@ pub struct ConfigResponse {
     pub stack_tab_bg_rgb: [u8; 3],
     pub stack_tab_active_fg_rgb: [u8; 3],
     pub stack_tab_active_bg_rgb: [u8; 3],
+    #[serde(default = "default_stack_tab_active_accent_rgb")]
+    pub stack_tab_active_accent_rgb: [u8; 3],
     pub stack_tab_max_width: i32,
     pub stack_tab_font_size: i32,
     #[serde(default)]
@@ -79,6 +85,7 @@ pub fn get_config(state: State<AppState>) -> ConfigResponse {
         stack_tab_bg_rgb: config.stack_tab_bg_rgb,
         stack_tab_active_fg_rgb: config.stack_tab_active_fg_rgb,
         stack_tab_active_bg_rgb: config.stack_tab_active_bg_rgb,
+        stack_tab_active_accent_rgb: config.stack_tab_active_accent_rgb,
         stack_tab_max_width: config.stack_tab_max_width,
         stack_tab_font_size: config.stack_tab_font_size,
         tile_layouts: Some(config.normalized_tile_layouts()),
@@ -127,6 +134,7 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
         config.stack_tab_bg_rgb = new_config.stack_tab_bg_rgb;
         config.stack_tab_active_fg_rgb = new_config.stack_tab_active_fg_rgb;
         config.stack_tab_active_bg_rgb = new_config.stack_tab_active_bg_rgb;
+        config.stack_tab_active_accent_rgb = new_config.stack_tab_active_accent_rgb;
         config.stack_tab_max_width = new_config.stack_tab_max_width;
         config.stack_tab_font_size = new_config.stack_tab_font_size;
         if let Some(tile_layouts) = new_config.tile_layouts {

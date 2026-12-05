@@ -66,6 +66,7 @@ pub struct Config {
     pub stack_tab_bg_rgb: [u8; 3],
     pub stack_tab_active_fg_rgb: [u8; 3],
     pub stack_tab_active_bg_rgb: [u8; 3],
+    pub stack_tab_active_accent_rgb: [u8; 3],
     pub stack_tab_max_width: i32,
     pub stack_tab_font_size: i32,
     pub tile_layouts: Vec<String>,
@@ -132,6 +133,7 @@ impl Default for Config {
             stack_tab_bg_rgb: [32, 32, 32],
             stack_tab_active_fg_rgb: [255, 255, 255],
             stack_tab_active_bg_rgb: [53, 155, 234],
+            stack_tab_active_accent_rgb: [128, 212, 178],
             stack_tab_max_width: 240,
             stack_tab_font_size: 12,
             tile_layouts: crate::tiling::DEFAULT_TILE_LAYOUTS
@@ -145,12 +147,14 @@ impl Default for Config {
 }
 
 pub fn config_path() -> PathBuf {
-    let local_app_data = std::env::var("LOCALAPPDATA")
-        .unwrap_or_else(|_| {
-            let home = std::env::var("USERPROFILE")
-                .unwrap_or_else(|_| r"C:\Users\Default".to_string());
-            PathBuf::from(home).join("AppData").join("Local").to_string_lossy().into_owned()
-        });
+    let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Default".to_string());
+        PathBuf::from(home)
+            .join("AppData")
+            .join("Local")
+            .to_string_lossy()
+            .into_owned()
+    });
     let dir = PathBuf::from(local_app_data).join("tile_wm");
     fs::create_dir_all(&dir).ok();
     dir.join("config.toml")
@@ -225,6 +229,11 @@ pub fn render_config_preserving_comments(existing: &str, config: &Config) -> Str
         root,
         "stack_tab_active_bg_rgb",
         &config.stack_tab_active_bg_rgb,
+    );
+    set_u8_array(
+        root,
+        "stack_tab_active_accent_rgb",
+        &config.stack_tab_active_accent_rgb,
     );
     set_i64(
         root,
@@ -365,7 +374,8 @@ fn set_apps(doc: &mut Document, apps: &[AppConfig]) {
     }
 
     if apps.is_empty() {
-        doc.as_table_mut().insert("apps", toml_edit::value(Array::new()));
+        doc.as_table_mut()
+            .insert("apps", toml_edit::value(Array::new()));
         return;
     }
 
@@ -374,7 +384,12 @@ fn set_apps(doc: &mut Document, apps: &[AppConfig]) {
         .get("apps")
         .and_then(|item| item.as_array_of_tables())
         .and_then(|aot| aot.get(0))
-        .and_then(|t| t.decor().prefix().and_then(|p| p.as_str()).map(|s| s.to_string()));
+        .and_then(|t| {
+            t.decor()
+                .prefix()
+                .and_then(|p| p.as_str())
+                .map(|s| s.to_string())
+        });
 
     let mut aot = ArrayOfTables::new();
     for (idx, app) in apps.iter().enumerate() {
@@ -454,7 +469,12 @@ fn set_window_groups(doc: &mut Document, groups: &[WindowGroupConfig]) {
         .get("window_groups")
         .and_then(|item| item.as_array_of_tables())
         .and_then(|aot| aot.get(0))
-        .and_then(|t| t.decor().prefix().and_then(|p| p.as_str()).map(|s| s.to_string()));
+        .and_then(|t| {
+            t.decor()
+                .prefix()
+                .and_then(|p| p.as_str())
+                .map(|s| s.to_string())
+        });
 
     let mut aot = ArrayOfTables::new();
     for (idx, group) in groups.iter().enumerate() {
@@ -520,6 +540,7 @@ args = []
         assert_eq!(reparsed.window_x, 2130);
         assert!(reparsed.flip_main);
         assert_eq!(reparsed.stack_bar_height, 28);
+        assert_eq!(reparsed.stack_tab_active_accent_rgb, [128, 212, 178]);
         assert_eq!(reparsed.apps.len(), 1);
         assert_eq!(reparsed.apps[0].path, r"C:\Windows\explorer.exe");
     }

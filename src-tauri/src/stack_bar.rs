@@ -97,7 +97,7 @@ static DRAG_GHOST_VISUAL: Mutex<DragGhostVisual> = Mutex::new(DragGhostVisual {
     hicon: 0,
     bg_rgb: [53, 155, 234],
     fg_rgb: [255, 255, 255],
-    accent_rgb: [255, 255, 255],
+    accent_rgb: [128, 212, 178],
     font_size: 12,
     scale: 1.0,
     needs_repaint: true,
@@ -534,10 +534,11 @@ pub fn compute_tab_ghost_origin(cx: i32, cy: i32, grab_offset: (i32, i32)) -> (i
 fn resolve_tab_ghost_colors(config: &crate::config::Config) -> ([u8; 3], [u8; 3], [u8; 3]) {
     let active_fg = config.stack_tab_active_fg_rgb;
     let active_bg = config.stack_tab_active_bg_rgb;
+    let accent = config.stack_tab_active_accent_rgb;
     if active_fg == active_bg {
-        (config.stack_tab_bg_rgb, active_fg, active_fg)
+        (config.stack_tab_bg_rgb, active_fg, accent)
     } else {
-        (active_bg, active_fg, active_fg)
+        (active_bg, active_fg, accent)
     }
 }
 
@@ -1308,7 +1309,7 @@ unsafe extern "system" fn drag_ghost_wnd_proc(
                     let _ = FrameRect(hdc, &rc, border_brush);
                     let _ = DeleteObject(border_brush);
 
-                    let top_h = (2.0 * scale).round().max(2.0) as i32;
+                    let top_h = (4.0 * scale).round().max(3.0) as i32;
                     let top_rc = RECT {
                         left: rc.left,
                         top: rc.top,
@@ -1327,7 +1328,8 @@ unsafe extern "system" fn drag_ghost_wnd_proc(
 
                     let mut text_left = content_left;
                     if vis.hicon != 0 && content_right - content_left >= icon_sz {
-                        let icon_y = rc.top + ((rc.bottom - rc.top - icon_sz) / 2).max(0);
+                        let icon_y =
+                            rc.top + top_h + ((rc.bottom - rc.top - top_h - icon_sz) / 2).max(0);
                         let _ = DrawIconEx(
                             hdc,
                             content_left,
@@ -1366,7 +1368,7 @@ unsafe extern "system" fn drag_ghost_wnd_proc(
                         let old_font = SelectObject(hdc, hfont);
                         let mut text_rc = RECT {
                             left: text_left,
-                            top: rc.top + (top_h / 2),
+                            top: rc.top + top_h,
                             right: content_right,
                             bottom: rc.bottom,
                         };
@@ -1503,5 +1505,23 @@ mod tests {
 
         // Ghost origin tracks cursor minus grab offset
         assert_eq!(compute_tab_ghost_origin(600, 300, (42, 14)), (558, 286));
+    }
+
+    #[test]
+    fn resolve_tab_ghost_colors_uses_separate_active_accent() {
+        let mut cfg = crate::config::Config::default();
+        assert_eq!(cfg.stack_tab_active_accent_rgb, [128, 212, 178]);
+        assert_eq!(
+            resolve_tab_ghost_colors(&cfg),
+            ([53, 155, 234], [255, 255, 255], [128, 212, 178])
+        );
+
+        // When active fg == active bg, fallback bg is stack_tab_bg_rgb while preserving accent
+        cfg.stack_tab_active_bg_rgb = cfg.stack_tab_active_fg_rgb;
+        cfg.stack_tab_active_accent_rgb = [10, 20, 30];
+        assert_eq!(
+            resolve_tab_ghost_colors(&cfg),
+            ([32, 32, 32], [255, 255, 255], [10, 20, 30])
+        );
     }
 }

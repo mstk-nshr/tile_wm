@@ -34,6 +34,8 @@ async function applyTheme() {
     }
     const activeFg = config.stack_tab_active_fg_rgb || config.button_highlight_fg_rgb;
     const activeBg = config.stack_tab_active_bg_rgb || config.button_highlight_bg_rgb;
+    const activeAccent = config.stack_tab_active_accent_rgb || [128, 212, 178];
+    tabBar.style.setProperty("--tab-accent", `rgb(${activeAccent.join(", ")})`);
     if (activeFg && activeBg) {
       const sameColor =
         activeFg[0] === activeBg[0] &&
@@ -44,12 +46,10 @@ async function applyTheme() {
         tabBar.style.setProperty("--tab-active-bg", "rgba(255, 255, 255, 0.18)");
         tabBar.style.setProperty("--tab-hover-bg", "rgba(255, 255, 255, 0.10)");
         tabBar.style.setProperty("--tab-active-fg", `rgb(${activeFg.join(", ")})`);
-        tabBar.style.setProperty("--tab-accent", `rgb(${activeFg.join(", ")})`);
       } else {
         tabBar.style.setProperty("--tab-active-bg", `rgb(${activeBg.join(", ")})`);
         tabBar.style.setProperty("--tab-hover-bg", `rgba(${activeBg.join(", ")}, 0.65)`);
         tabBar.style.setProperty("--tab-active-fg", `rgb(${activeFg.join(", ")})`);
-        tabBar.style.setProperty("--tab-accent", `rgb(${activeFg.join(", ")})`);
       }
     }
     if (config.stack_tab_max_width) {

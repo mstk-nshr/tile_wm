@@ -43,7 +43,7 @@ body {
   gap: 6px;
   padding: 0 8px;
   border: none;
-  border-top: 2px solid transparent;
+  border-top: 4px solid transparent;
   border-radius: 5px 5px 0 0;
   cursor: pointer;
   color: rgb(var(--button-fg-rgb, 150, 150, 150));
@@ -62,13 +62,13 @@ body {
 .stack-tab.active {
   background: var(--tab-active-bg, rgba(255, 255, 255, 0.18));
   color: var(--tab-active-fg, rgb(255, 255, 255));
-  border-top-color: var(--tab-accent, rgba(255, 255, 255, 0.85));
+  border-top-color: var(--tab-accent, rgb(128, 212, 178));
   font-weight: 600;
 }
 
 .stack-tab.dragging {
   opacity: 0.55;
-  border-top-color: var(--tab-accent, rgba(255, 255, 255, 0.85));
+  border-top-color: var(--tab-accent, rgb(128, 212, 178));
 }
 
 body.tab-dragging,
