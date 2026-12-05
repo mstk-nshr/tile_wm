@@ -1,8 +1,8 @@
 //! Window-group capture, persistence, and restore (launch + reposition).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::path::Path;
+use std::process::Child;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -705,13 +705,6 @@ struct PendingWindow {
     last_positioned: Option<Instant>,
 }
 
-fn default_work_dir() -> PathBuf {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| r"C:\Users\Default".to_string());
-    PathBuf::from(home)
-}
-
 fn reposition_window(hwnd_raw: isize, target: &WindowGroupWindow) {
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
@@ -776,26 +769,21 @@ fn launch_and_reposition_worker(windows: Vec<WindowGroupWindow>) {
             std::thread::sleep(Duration::from_millis(250));
         }
 
-        let mut cmd = Command::new(&target.path);
-        cmd.args(&target.args);
-        let dir = match target.work_dir {
-            Some(ref d) if !d.trim().is_empty() && Path::new(d).is_dir() => PathBuf::from(d),
-            _ => default_work_dir(),
-        };
-        cmd.current_dir(dir);
-
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id();
+        match crate::commands::spawn_app_process(
+            &target.path,
+            &target.args,
+            target.work_dir.as_deref(),
+        ) {
+            Ok(spawned) => {
                 println!(
-                    "[tile_wm] window_group: launched '{}' (pid={}) target=({}, {}, {}x{})",
-                    target.path, pid, target.x, target.y, target.width, target.height
+                    "[tile_wm] window_group: launched '{}' (pid={:?}) target=({}, {}, {}x{})",
+                    target.path, spawned.pid, target.x, target.y, target.width, target.height
                 );
                 pending.push(PendingWindow {
                     target,
                     exe_name,
-                    spawned_pid: Some(pid),
-                    child: Some(child),
+                    spawned_pid: spawned.pid,
+                    child: spawned.child,
                     spawned_at: Instant::now(),
                     exited_at: None,
                     claimed_hwnd: None,
@@ -1146,6 +1134,7 @@ pub async fn confirm_delete_window_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn shortcut_validation_accepts_alphanumeric_and_uppercases() {

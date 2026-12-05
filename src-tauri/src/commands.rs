@@ -1,11 +1,20 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, RECT, RPC_E_CHANGED_MODE};
+use windows::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily, PackageFamilyNameFromFullName,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+};
 use windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -1247,24 +1256,587 @@ pub fn reload_app(app: tauri::AppHandle) {
     });
 }
 
+pub(crate) struct SpawnedApp {
+    pub child: Option<std::process::Child>,
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestAppEntry {
+    id: String,
+    executable: String,
+    aliases: Vec<String>,
+}
+
+/// Expand Windows-style `%VAR%` environment variables in a path or directory string.
+pub(crate) fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after_start[end + 1..];
+        } else {
+            out.push('%');
+            rest = after_start;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn default_launch_work_dir() -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| r"C:\Users\Default".to_string());
+    PathBuf::from(home)
+}
+
+fn resolve_launch_work_dir(work_dir: Option<&str>) -> PathBuf {
+    if let Some(dir) = work_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let expanded = expand_env_vars(trimmed);
+            let p = PathBuf::from(&expanded);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    default_launch_work_dir()
+}
+
+/// Detect whether `path` points to an executable inside a WindowsApps MSIX/AppX package
+/// directory (e.g. `C:\Program Files\WindowsApps\<PackageFullName>\<RelExe>`),
+/// returning `(package_root, package_full_name, rel_exe)`.
+///
+/// Paths inside `%LOCALAPPDATA%\Microsoft\WindowsApps` (AppExecutionAliases) return `None`
+/// so they are executed directly.
+fn parse_windowsapps_path(path: &str) -> Option<(PathBuf, String, String)> {
+    let normalized = path.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+
+    // AppExecutionAlias directory (`...\Microsoft\WindowsApps\...`) is directly executable.
+    if lower.contains("\\microsoft\\windowsapps\\") {
+        return None;
+    }
+
+    let marker = "\\windowsapps\\";
+    let idx = lower.find(marker)?;
+    let prefix_end = idx + marker.len();
+    let after_marker = &normalized[prefix_end..];
+    let sep = after_marker.find('\\')?;
+    let package_full_name = &after_marker[..sep];
+    let rel_exe = after_marker[sep + 1..].trim_start_matches('\\');
+
+    if package_full_name.is_empty() || rel_exe.is_empty() {
+        return None;
+    }
+
+    let package_root = PathBuf::from(&normalized[..prefix_end + sep]);
+    Some((
+        package_root,
+        package_full_name.to_string(),
+        rel_exe.to_string(),
+    ))
+}
+
+fn derive_package_family_name_fallback(package_full_name: &str) -> Option<String> {
+    // Format: <Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>
+    let parts: Vec<&str> = package_full_name.rsplitn(5, '_').collect();
+    if parts.len() == 5 && !parts[4].is_empty() && !parts[0].is_empty() {
+        Some(format!("{}_{}", parts[4], parts[0]))
+    } else {
+        None
+    }
+}
+
+fn get_package_family_name(package_full_name: &str) -> Option<String> {
+    let wide: Vec<u16> = package_full_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut length = 0u32;
+        let _ = PackageFamilyNameFromFullName(
+            PCWSTR::from_raw(wide.as_ptr()),
+            &mut length,
+            PWSTR::null(),
+        );
+        if length > 0 {
+            let mut buffer = vec![0u16; length as usize];
+            if PackageFamilyNameFromFullName(
+                PCWSTR::from_raw(wide.as_ptr()),
+                &mut length,
+                PWSTR::from_raw(buffer.as_mut_ptr()),
+            )
+            .is_ok()
+            {
+                let len = (length as usize).saturating_sub(1);
+                let pfn = String::from_utf16_lossy(&buffer[..len]);
+                if !pfn.is_empty() {
+                    return Some(pfn);
+                }
+            }
+        }
+    }
+    derive_package_family_name_fallback(package_full_name)
+}
+
+fn get_package_install_path_by_full_name(full_name: &str) -> Option<PathBuf> {
+    let wide: Vec<u16> = full_name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut length = 0u32;
+        let _ =
+            GetPackagePathByFullName(PCWSTR::from_raw(wide.as_ptr()), &mut length, PWSTR::null());
+        if length == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; length as usize];
+        if GetPackagePathByFullName(
+            PCWSTR::from_raw(wide.as_ptr()),
+            &mut length,
+            PWSTR::from_raw(buffer.as_mut_ptr()),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let len = (length as usize).saturating_sub(1);
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
+    }
+}
+
+fn resolve_current_package_root(
+    original_root: &Path,
+    package_family_name: &str,
+) -> Option<PathBuf> {
+    if original_root.join("AppxManifest.xml").is_file() {
+        return Some(original_root.to_path_buf());
+    }
+
+    // If the app was updated to a newer version, look up the currently installed package by family name.
+    let family_wide: Vec<u16> = package_family_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut count = 0u32;
+        let mut buf_len = 0u32;
+        let _ = GetPackagesByPackageFamily(
+            PCWSTR::from_raw(family_wide.as_ptr()),
+            &mut count,
+            None,
+            &mut buf_len,
+            PWSTR::null(),
+        );
+        if count == 0 || buf_len == 0 {
+            return None;
+        }
+
+        let mut ptrs: Vec<PWSTR> = vec![PWSTR::null(); count as usize];
+        let mut buf: Vec<u16> = vec![0u16; buf_len as usize];
+        if GetPackagesByPackageFamily(
+            PCWSTR::from_raw(family_wide.as_ptr()),
+            &mut count,
+            Some(ptrs.as_mut_ptr()),
+            &mut buf_len,
+            PWSTR::from_raw(buf.as_mut_ptr()),
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        for ptr in ptrs.iter().take(count as usize) {
+            if !ptr.is_null() {
+                if let Ok(full_name) = ptr.to_string() {
+                    if let Some(install_path) = get_package_install_path_by_full_name(&full_name) {
+                        if install_path.join("AppxManifest.xml").is_file() {
+                            return Some(install_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let attr_bytes = attr_name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'"' || ch == b'\'' {
+            let quote = ch;
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_whitespace() && bytes[i..].starts_with(attr_bytes) {
+            let mut j = i + attr_bytes.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    let val_start = j + 1;
+                    if let Some(rel_end) = tag[val_start..].find(quote as char) {
+                        return Some(tag[val_start..val_start + rel_end].to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_execution_aliases(body: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel_lt) = body[pos..].find('<') {
+        let lt = pos + rel_lt;
+        let Some(gt) = find_tag_end(body, lt + 1) else {
+            break;
+        };
+        let tag = &body[lt..=gt];
+        // Match `<ExecutionAlias ...>` or `<prefix:ExecutionAlias ...>`
+        let tag_name = tag[1..]
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        let local_name = tag_name.rsplit(':').next().unwrap_or(tag_name);
+        if local_name.eq_ignore_ascii_case("ExecutionAlias") {
+            if let Some(alias) = extract_xml_attr(tag, "Alias") {
+                let trimmed = alias.trim();
+                if !trimmed.is_empty()
+                    && !aliases
+                        .iter()
+                        .any(|a: &String| a.eq_ignore_ascii_case(trimmed))
+                {
+                    aliases.push(trimmed.to_string());
+                }
+            }
+        }
+        pos = gt + 1;
+    }
+    aliases
+}
+
+fn parse_manifest_applications(xml: &str) -> Vec<ManifestAppEntry> {
+    let cleaned = strip_xml_comments(xml);
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(rel_idx) = cleaned[pos..].find("<Application") {
+        let start = pos + rel_idx;
+        let after = &cleaned[start + "<Application".len()..];
+        let Some(next_char) = after.chars().next() else {
+            break;
+        };
+        if !next_char.is_ascii_whitespace() && next_char != '>' && next_char != '/' {
+            pos = start + "<Application".len();
+            continue;
+        }
+        let Some(open_end) = find_tag_end(&cleaned, start + 1) else {
+            break;
+        };
+        let open_tag = &cleaned[start..=open_end];
+        let self_closing = cleaned[..open_end].trim_end().ends_with('/');
+        let (body, next_pos) = if self_closing {
+            ("", open_end + 1)
+        } else if let Some(rel_close) = cleaned[open_end + 1..].find("</Application>") {
+            let body_end = open_end + 1 + rel_close;
+            (
+                &cleaned[open_end + 1..body_end],
+                body_end + "</Application>".len(),
+            )
+        } else {
+            ("", open_end + 1)
+        };
+
+        if let Some(id) = extract_xml_attr(open_tag, "Id") {
+            let executable = extract_xml_attr(open_tag, "Executable").unwrap_or_default();
+            let aliases = extract_execution_aliases(body);
+            entries.push(ManifestAppEntry {
+                id,
+                executable,
+                aliases,
+            });
+        }
+
+        pos = next_pos;
+    }
+
+    entries
+}
+
+fn match_manifest_application<'a>(
+    entries: &'a [ManifestAppEntry],
+    rel_exe: &str,
+) -> Option<&'a ManifestAppEntry> {
+    let target_norm = rel_exe.replace('/', "\\");
+    let target_file = Path::new(&target_norm)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target_norm.clone());
+
+    entries
+        .iter()
+        .find(|e| {
+            e.executable
+                .replace('/', "\\")
+                .eq_ignore_ascii_case(&target_norm)
+        })
+        .or_else(|| {
+            entries.iter().find(|e| {
+                Path::new(&e.executable.replace('/', "\\"))
+                    .file_name()
+                    .map(|s| s.to_string_lossy().eq_ignore_ascii_case(&target_file))
+                    .unwrap_or(false)
+            })
+        })
+        .or_else(|| {
+            if entries.len() == 1 {
+                entries.first()
+            } else {
+                None
+            }
+        })
+}
+
+fn find_existing_app_execution_alias(
+    package_family_name: &str,
+    aliases: &[String],
+) -> Option<PathBuf> {
+    let local_app_data = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_launch_work_dir().join("AppData").join("Local"));
+    let base_dir = local_app_data.join("Microsoft").join("WindowsApps");
+
+    for alias in aliases {
+        let family_alias = base_dir.join(package_family_name).join(alias);
+        if std::fs::symlink_metadata(&family_alias).is_ok() {
+            return Some(family_alias);
+        }
+        let global_alias = base_dir.join(alias);
+        if std::fs::symlink_metadata(&global_alias).is_ok() {
+            return Some(global_alias);
+        }
+    }
+    None
+}
+
+fn format_windows_cmd_args(args: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let needs_quotes = arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
+        if !needs_quotes {
+            out.push_str(arg);
+            continue;
+        }
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+    out
+}
+
+fn activate_app_by_aumid(aumid: &str, args: &[String]) -> Result<u32, String> {
+    let aumid_w: Vec<u16> = aumid.encode_utf16().chain(std::iter::once(0)).collect();
+    let args_str = format_windows_cmd_args(args);
+    let args_w: Option<Vec<u16>> = if args_str.is_empty() {
+        None
+    } else {
+        Some(args_str.encode_utf16().chain(std::iter::once(0)).collect())
+    };
+
+    unsafe {
+        let co_res = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = if co_res.is_ok() {
+            true
+        } else if co_res == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return Err(format!("CoInitializeEx failed: {:?}", co_res));
+        };
+
+        let res = (|| -> Result<u32, String> {
+            let mgr: IApplicationActivationManager =
+                CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL)
+                    .map_err(|e| format!("CoCreateInstance(ApplicationActivationManager): {e}"))?;
+            let args_pcwstr = match args_w {
+                Some(ref w) => PCWSTR(w.as_ptr()),
+                None => PCWSTR::null(),
+            };
+            let pid = mgr
+                .ActivateApplication(PCWSTR(aumid_w.as_ptr()), args_pcwstr, AO_NONE)
+                .map_err(|e| format!("ActivateApplication('{aumid}'): {e}"))?;
+            Ok(pid)
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+pub(crate) fn spawn_app_process(
+    path: &str,
+    args: &[String],
+    work_dir: Option<&str>,
+) -> Result<SpawnedApp, String> {
+    let expanded_path = expand_env_vars(path.trim());
+    if expanded_path.is_empty() {
+        return Err("App path is empty".to_string());
+    }
+    let target_dir = resolve_launch_work_dir(work_dir);
+
+    if let Some((orig_root, package_full_name, rel_exe)) = parse_windowsapps_path(&expanded_path) {
+        if let Some(family_name) = get_package_family_name(&package_full_name) {
+            if let Some(pkg_root) = resolve_current_package_root(&orig_root, &family_name) {
+                let manifest_path = pkg_root.join("AppxManifest.xml");
+                if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
+                    let entries = parse_manifest_applications(&xml);
+                    if let Some(entry) = match_manifest_application(&entries, &rel_exe) {
+                        if let Some(alias_path) =
+                            find_existing_app_execution_alias(&family_name, &entry.aliases)
+                        {
+                            match std::process::Command::new(&alias_path)
+                                .args(args)
+                                .current_dir(&target_dir)
+                                .spawn()
+                            {
+                                Ok(child) => {
+                                    let pid = child.id();
+                                    return Ok(SpawnedApp {
+                                        child: Some(child),
+                                        pid: Some(pid),
+                                    });
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[tile_wm] AppExecutionAlias spawn failed for '{}': {}, falling back to AUMID activation",
+                                        alias_path.display(),
+                                        e
+                                    );
+                                }
+                            }
+                        }
+
+                        let aumid = format!("{}!{}", family_name, entry.id);
+                        let pid = activate_app_by_aumid(&aumid, args)?;
+                        return Ok(SpawnedApp {
+                            child: None,
+                            pid: Some(pid),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let child = std::process::Command::new(&expanded_path)
+        .args(args)
+        .current_dir(&target_dir)
+        .spawn()
+        .map_err(|e| format!("Failed to launch app '{path}': {e}"))?;
+    let pid = child.id();
+    Ok(SpawnedApp {
+        child: Some(child),
+        pid: Some(pid),
+    })
+}
+
 #[tauri::command]
 pub fn launch_app(path: String, args: Vec<String>, work_dir: Option<String>) -> Result<(), String> {
-    let mut cmd = std::process::Command::new(&path);
-    cmd.args(&args);
-
-    let target_dir = match work_dir {
-        Some(ref dir) if !dir.trim().is_empty() => std::path::PathBuf::from(dir),
-        _ => {
-            let home = std::env::var("USERPROFILE")
-                .or_else(|_| std::env::var("HOME"))
-                .unwrap_or_else(|_| r"C:\Users\Default".to_string());
-            std::path::PathBuf::from(home)
-        }
-    };
-    cmd.current_dir(target_dir);
-
-    cmd.spawn()
-        .map_err(|e| format!("Failed to launch app '{path}': {e}"))?;
+    if let Err(e) = spawn_app_process(&path, &args, work_dir.as_deref()) {
+        eprintln!("[tile_wm] launch_app failed: {}", e);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -2126,5 +2698,164 @@ mod tests {
         ));
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].path, r"C:\c.exe");
+    }
+
+    #[test]
+    fn expand_env_vars_substitutes_known_vars_and_preserves_unknown() {
+        std::env::set_var("TILE_WM_TEST_VAR", r"C:\Custom\Dir");
+        assert_eq!(
+            expand_env_vars(r"%TILE_WM_TEST_VAR%\bin\app.exe"),
+            r"C:\Custom\Dir\bin\app.exe"
+        );
+        assert_eq!(
+            expand_env_vars(r"%TILE_WM_UNKNOWN_VAR_XYZ%\app.exe"),
+            r"%TILE_WM_UNKNOWN_VAR_XYZ%\app.exe"
+        );
+        assert_eq!(
+            expand_env_vars(r"C:\no\percent\path.exe"),
+            r"C:\no\percent\path.exe"
+        );
+        assert_eq!(expand_env_vars(r"100%done"), r"100%done");
+    }
+
+    #[test]
+    fn parse_windowsapps_path_recognizes_package_binaries_and_skips_aliases() {
+        assert_eq!(
+            parse_windowsapps_path(
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe"
+            ),
+            Some((
+                PathBuf::from(
+                    r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe"
+                ),
+                "Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe".to_string(),
+                "WindowsTerminal.exe".to_string(),
+            ))
+        );
+
+        assert_eq!(
+            parse_windowsapps_path(
+                r"c:/program files/windowsapps/Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe/PaintApp/mspaint.exe"
+            ),
+            Some((
+                PathBuf::from(
+                    r"c:\program files\windowsapps\Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe"
+                ),
+                "Microsoft.Paint_11.2609.441.0_x64__8wekyb3d8bbwe".to_string(),
+                r"PaintApp\mspaint.exe".to_string(),
+            ))
+        );
+
+        // AppExecutionAlias paths in %LOCALAPPDATA%\Microsoft\WindowsApps must NOT be treated as package dirs
+        assert_eq!(
+            parse_windowsapps_path(r"C:\Users\masat\AppData\Local\Microsoft\WindowsApps\wt.exe"),
+            None
+        );
+        assert_eq!(
+            parse_windowsapps_path(
+                r"C:\Users\masat\AppData\Local\Microsoft\WindowsApps\Microsoft.WindowsTerminal_8wekyb3d8bbwe\wt.exe"
+            ),
+            None
+        );
+        assert_eq!(parse_windowsapps_path(r"C:\Windows\explorer.exe"), None);
+    }
+
+    #[test]
+    fn derive_package_family_name_handles_standard_and_underscored_names() {
+        assert_eq!(
+            derive_package_family_name_fallback(
+                "Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe"
+            ),
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe".to_string())
+        );
+        assert_eq!(
+            derive_package_family_name_fallback("My_Custom_App_1.0.0.0_neutral_split_abc123def"),
+            Some("My_Custom_App_abc123def".to_string())
+        );
+        assert_eq!(derive_package_family_name_fallback("not_a_package"), None);
+    }
+
+    #[test]
+    fn parse_and_match_manifest_applications_extracts_id_and_aliases() {
+        let wt_manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <!-- <Application Id="Fake" Executable="Fake.exe" /> -->
+  <Applications>
+    <Application Id="App" Executable="WindowsTerminal.exe" EntryPoint="Windows.FullTrustApplication">
+      <Extensions>
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="wt.exe">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="wt.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>"#;
+
+        let entries = parse_manifest_applications(wt_manifest);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "App");
+        assert_eq!(entries[0].executable, "WindowsTerminal.exe");
+        assert_eq!(entries[0].aliases, vec!["wt.exe".to_string()]);
+
+        let matched = match_manifest_application(&entries, "WindowsTerminal.exe").unwrap();
+        assert_eq!(matched.id, "App");
+
+        let multi_manifest = r#"<Applications>
+  <Application Id="FirstApp" Executable="Sub\One.exe" />
+  <Application Executable="Sub\Two.exe" Id="SecondApp">
+    <Extensions>
+      <uap5:Extension Category="windows.appExecutionAlias">
+        <uap5:AppExecutionAlias>
+          <desktop:ExecutionAlias Alias="two.exe"/>
+          <desktop:ExecutionAlias Alias="TWO.EXE"/>
+        </uap5:AppExecutionAlias>
+      </uap5:Extension>
+    </Extensions>
+  </Application>
+</Applications>"#;
+
+        let multi_entries = parse_manifest_applications(multi_manifest);
+        assert_eq!(multi_entries.len(), 2);
+        let m2 = match_manifest_application(&multi_entries, r"Sub\Two.exe").unwrap();
+        assert_eq!(m2.id, "SecondApp");
+        assert_eq!(m2.aliases, vec!["two.exe".to_string()]);
+    }
+
+    #[test]
+    fn format_windows_cmd_args_quotes_spaces_and_quotes() {
+        assert_eq!(format_windows_cmd_args(&[]), "");
+        assert_eq!(
+            format_windows_cmd_args(&["-p".into(), "PowerShell 7".into(), r#"a"b"#.into()]),
+            r#"-p "PowerShell 7" "a\"b""#
+        );
+    }
+
+    #[test]
+    fn resolves_installed_windows_terminal_alias_when_present() {
+        let family = "Microsoft.WindowsTerminal_8wekyb3d8bbwe";
+        let synthetic_old_root = Path::new(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_0.0.0.0_x64__8wekyb3d8bbwe",
+        );
+        let Some(pkg_root) = resolve_current_package_root(synthetic_old_root, family) else {
+            return; // Windows Terminal not installed on this machine
+        };
+        let manifest_path = pkg_root.join("AppxManifest.xml");
+        let xml = std::fs::read_to_string(&manifest_path).expect("read AppxManifest.xml");
+        let entries = parse_manifest_applications(&xml);
+        let entry = match_manifest_application(&entries, "WindowsTerminal.exe")
+            .expect("WindowsTerminal.exe entry in AppxManifest.xml");
+        assert!(!entry.id.is_empty());
+        assert!(entry
+            .aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("wt.exe")));
+        let alias = find_existing_app_execution_alias(family, &entry.aliases)
+            .expect("wt.exe AppExecutionAlias exists");
+        assert!(alias
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("wt.exe"));
     }
 }
