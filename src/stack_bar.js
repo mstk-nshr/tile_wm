@@ -173,7 +173,24 @@ function renderTabs(stackState) {
         suppressClickHwnd = win.hwnd;
         btn.classList.add("dragging");
         document.body.classList.add("tab-dragging");
-        invoke("start_stack_tab_drag", { hwnd: win.hwnd }).catch((err) => {
+        const rect = btn.getBoundingClientRect();
+        const scale = window.devicePixelRatio || 1;
+        const tabWidth = Math.max(1, Math.round(rect.width * scale));
+        const tabHeight = Math.max(1, Math.round(rect.height * scale));
+        const grabOffsetX = Math.round(
+          Math.min(Math.max(dragState.startX - rect.left, 0), rect.width) * scale
+        );
+        const grabOffsetY = Math.round(
+          Math.min(Math.max(dragState.startY - rect.top, 0), rect.height) * scale
+        );
+        invoke("start_stack_tab_drag", {
+          hwnd: win.hwnd,
+          tabWidth,
+          tabHeight,
+          grabOffsetX,
+          grabOffsetY,
+          scale,
+        }).catch((err) => {
           console.error("start_stack_tab_drag failed:", err);
         });
       }

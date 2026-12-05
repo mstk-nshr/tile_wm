@@ -12,8 +12,11 @@ use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
-    PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    FrameRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -25,11 +28,15 @@ use crate::AppState;
 
 const WM_APP_SHOW_DROP_OVERLAY: u32 = WM_APP + 11;
 const WM_APP_HIDE_DROP_OVERLAY: u32 = WM_APP + 12;
+const WM_APP_SHOW_OR_MOVE_DRAG_GHOST: u32 = WM_APP + 13;
+const WM_APP_HIDE_DRAG_GHOST: u32 = WM_APP + 14;
 const DROP_OVERLAY_ALPHA: u8 = 85;
+const DRAG_GHOST_ALPHA: u8 = 225;
 const TAB_DRAG_SAFETY_TIMEOUT: Duration = Duration::from_secs(30);
 
 static TAB_DRAG_APP_HANDLE: OnceLock<Mutex<tauri::AppHandle>> = OnceLock::new();
 static DROP_OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static DRAG_GHOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static IS_TAB_DRAGGING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +53,9 @@ struct ActiveTabDrag {
     excluded_rects: Vec<(i32, i32, i32, i32)>,
     accent_rgb: [u8; 3],
     hovered_target: Option<isize>,
+    ghost_size: (i32, i32),
+    ghost_grab_offset: (i32, i32),
+    ghost_pos: Option<(i32, i32)>,
     started_at: Instant,
 }
 
@@ -55,11 +65,42 @@ struct DropOverlayVisual {
     accent_rgb: [u8; 3],
 }
 
+#[derive(Debug, Clone)]
+struct DragGhostVisual {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    title: String,
+    hicon: isize,
+    bg_rgb: [u8; 3],
+    fg_rgb: [u8; 3],
+    accent_rgb: [u8; 3],
+    font_size: i32,
+    scale: f64,
+    needs_repaint: bool,
+}
+
 static ACTIVE_TAB_DRAG: Mutex<Option<ActiveTabDrag>> = Mutex::new(None);
 
 static DROP_OVERLAY_VISUAL: Mutex<DropOverlayVisual> = Mutex::new(DropOverlayVisual {
     rect: (0, 0, 100, 100),
     accent_rgb: [53, 155, 234],
+});
+
+static DRAG_GHOST_VISUAL: Mutex<DragGhostVisual> = Mutex::new(DragGhostVisual {
+    x: 0,
+    y: 0,
+    width: 160,
+    height: 28,
+    title: String::new(),
+    hicon: 0,
+    bg_rgb: [53, 155, 234],
+    fg_rgb: [255, 255, 255],
+    accent_rgb: [255, 255, 255],
+    font_size: 12,
+    scale: 1.0,
+    needs_repaint: true,
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,6 +497,61 @@ pub fn find_tab_drop_candidate<'a>(
     candidates.iter().find(|c| rect_contains(c.rect, x, y))
 }
 
+/// Pure helper: compute physical `(width, height)` and `(grab_offset_x, grab_offset_y)`
+/// for the floating tab ghost, falling back to estimates from `bar_rect` when not provided.
+pub fn compute_tab_ghost_geometry(
+    bar_rect: (i32, i32, i32, i32),
+    tab_count: usize,
+    max_tab_width_px: i32,
+    tab_width: Option<i32>,
+    tab_height: Option<i32>,
+    grab_offset_x: Option<i32>,
+    grab_offset_y: Option<i32>,
+) -> ((i32, i32), (i32, i32)) {
+    let (_, _, bar_w, bar_h) = bar_rect;
+    let count = tab_count.max(1) as i32;
+    let fallback_w = (bar_w / count).clamp(72, max_tab_width_px.max(72));
+    let fallback_h = bar_h.max(20);
+
+    let width = tab_width.filter(|&w| w > 0).unwrap_or(fallback_w);
+    let height = tab_height.filter(|&h| h > 0).unwrap_or(fallback_h);
+
+    let ox = grab_offset_x
+        .map(|x| x.clamp(0, width))
+        .unwrap_or(width / 2);
+    let oy = grab_offset_y
+        .map(|y| y.clamp(0, height))
+        .unwrap_or(height / 2);
+
+    ((width, height), (ox, oy))
+}
+
+/// Pure helper: compute top-left `(x, y)` of the floating tab ghost for cursor `(cx, cy)`.
+pub fn compute_tab_ghost_origin(cx: i32, cy: i32, grab_offset: (i32, i32)) -> (i32, i32) {
+    (cx - grab_offset.0, cy - grab_offset.1)
+}
+
+fn resolve_tab_ghost_colors(config: &crate::config::Config) -> ([u8; 3], [u8; 3], [u8; 3]) {
+    let active_fg = config.stack_tab_active_fg_rgb;
+    let active_bg = config.stack_tab_active_bg_rgb;
+    if active_fg == active_bg {
+        (config.stack_tab_bg_rgb, active_fg, active_fg)
+    } else {
+        (active_bg, active_fg, active_fg)
+    }
+}
+
+fn clear_drag_ghost_icon() {
+    if let Ok(mut vis) = DRAG_GHOST_VISUAL.lock() {
+        let old = std::mem::replace(&mut vis.hicon, 0);
+        if old != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(old as *mut std::ffi::c_void));
+            }
+        }
+    }
+}
+
 /// Returns true while a stack tab drag session is actively in progress.
 pub fn is_tab_dragging() -> bool {
     if !IS_TAB_DRAGGING.load(Ordering::Relaxed) {
@@ -467,6 +563,8 @@ pub fn is_tab_dragging() -> bool {
                 *guard = None;
                 IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
                 post_hide_drop_overlay();
+                post_hide_drag_ghost();
+                clear_drag_ghost_icon();
                 emit_tab_drag_end();
                 return false;
             }
@@ -490,14 +588,16 @@ pub fn cancel_tab_drag() -> bool {
     IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
     if had_drag {
         post_hide_drop_overlay();
+        post_hide_drag_ghost();
+        clear_drag_ghost_icon();
         emit_tab_drag_end();
     }
     had_drag
 }
 
-/// Update drop target highlight overlay while dragging a tab across the screen.
+/// Update drop target highlight overlay and floating tab ghost while dragging a tab across the screen.
 pub fn handle_tab_drag_move(pt: POINT) {
-    let action = {
+    let (ghost_move, drop_action) = {
         let mut guard = match ACTIVE_TAB_DRAG.try_lock() {
             Ok(g) => g,
             Err(_) => return,
@@ -507,27 +607,55 @@ pub fn handle_tab_drag_move(pt: POINT) {
             return;
         };
 
+        let next_origin = compute_tab_ghost_origin(pt.x, pt.y, drag.ghost_grab_offset);
+        let ghost_move = if drag.ghost_pos != Some(next_origin) {
+            drag.ghost_pos = Some(next_origin);
+            Some((
+                next_origin.0,
+                next_origin.1,
+                drag.ghost_size.0,
+                drag.ghost_size.1,
+            ))
+        } else {
+            None
+        };
+
         let next_cand =
             find_tab_drop_candidate(&drag.candidates, &drag.excluded_rects, pt.x, pt.y).cloned();
         let next_hwnd = next_cand.as_ref().map(|c| c.hwnd);
-        if next_hwnd == drag.hovered_target {
-            return;
-        }
-        drag.hovered_target = next_hwnd;
-        next_cand.map(|c| (c.rect, drag.accent_rgb))
+        let drop_action = if next_hwnd != drag.hovered_target {
+            drag.hovered_target = next_hwnd;
+            Some(next_cand.map(|c| (c.rect, drag.accent_rgb)))
+        } else {
+            None
+        };
+
+        (ghost_move, drop_action)
     };
 
-    match action {
-        Some((rect, accent_rgb)) => {
-            if let Ok(mut vis) = DROP_OVERLAY_VISUAL.try_lock() {
-                vis.rect = rect;
-                vis.accent_rgb = accent_rgb;
+    if let Some(action) = drop_action {
+        match action {
+            Some((rect, accent_rgb)) => {
+                if let Ok(mut vis) = DROP_OVERLAY_VISUAL.try_lock() {
+                    vis.rect = rect;
+                    vis.accent_rgb = accent_rgb;
+                }
+                post_show_drop_overlay();
             }
-            post_show_drop_overlay();
+            None => {
+                post_hide_drop_overlay();
+            }
         }
-        None => {
-            post_hide_drop_overlay();
+    }
+
+    if let Some((gx, gy, gw, gh)) = ghost_move {
+        if let Ok(mut vis) = DRAG_GHOST_VISUAL.try_lock() {
+            vis.x = gx;
+            vis.y = gy;
+            vis.width = gw;
+            vis.height = gh;
         }
+        post_show_or_move_drag_ghost();
     }
 }
 
@@ -539,6 +667,8 @@ pub fn handle_tab_drag_drop(pt: POINT) {
             Err(_) => {
                 IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
                 post_hide_drop_overlay();
+                post_hide_drag_ghost();
+                clear_drag_ghost_icon();
                 emit_tab_drag_end();
                 return;
             }
@@ -548,6 +678,8 @@ pub fn handle_tab_drag_drop(pt: POINT) {
 
     IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
     post_hide_drop_overlay();
+    post_hide_drag_ghost();
+    clear_drag_ghost_icon();
     emit_tab_drag_end();
 
     let Some(drag) = completed else {
@@ -686,6 +818,11 @@ pub fn start_stack_tab_drag(
     app: tauri::AppHandle,
     state: State<AppState>,
     hwnd: isize,
+    tab_width: Option<i32>,
+    tab_height: Option<i32>,
+    grab_offset_x: Option<i32>,
+    grab_offset_y: Option<i32>,
+    scale: Option<f64>,
 ) -> Result<(), String> {
     let _ = TAB_DRAG_APP_HANDLE.set(Mutex::new(app.clone()));
     cancel_tab_drag();
@@ -742,6 +879,73 @@ pub fn start_stack_tab_drag(
 
     let excluded_rects = collect_excluded_ui_rects(&app);
 
+    let effective_scale = scale
+        .filter(|&s| s.is_finite() && s > 0.0)
+        .or_else(|| {
+            app.get_webview_window("stack_bar")
+                .and_then(|w| w.scale_factor().ok())
+                .filter(|&s| s > 0.0)
+        })
+        .unwrap_or(1.0);
+    let max_tab_width_px =
+        (config.stack_tab_max_width.max(72) as f64 * effective_scale).round() as i32;
+    let (ghost_size, ghost_grab_offset) = compute_tab_ghost_geometry(
+        st.bar_rect,
+        st.windows.len(),
+        max_tab_width_px,
+        tab_width,
+        tab_height,
+        grab_offset_x,
+        grab_offset_y,
+    );
+
+    let tab_title = st
+        .windows
+        .iter()
+        .find(|w| w.hwnd == hwnd)
+        .map(|w| {
+            let trimmed = w.title.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                let proc_label = w
+                    .process_name
+                    .trim_end_matches(".exe")
+                    .trim_end_matches(".EXE");
+                if !proc_label.is_empty() {
+                    proc_label.to_string()
+                } else {
+                    "Window".to_string()
+                }
+            }
+        })
+        .unwrap_or_else(|| "Window".to_string());
+
+    let hicon = desktop::get_hwnd_hicon_owned(hwnd).unwrap_or(0);
+    let (bg_rgb, fg_rgb, accent_rgb) = resolve_tab_ghost_colors(&config);
+
+    if let Ok(mut vis) = DRAG_GHOST_VISUAL.lock() {
+        let prev_icon = std::mem::replace(&mut vis.hicon, hicon);
+        if prev_icon != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(prev_icon as *mut std::ffi::c_void));
+            }
+        }
+        vis.width = ghost_size.0;
+        vis.height = ghost_size.1;
+        vis.title = tab_title;
+        vis.bg_rgb = bg_rgb;
+        vis.fg_rgb = fg_rgb;
+        vis.accent_rgb = accent_rgb;
+        vis.font_size = config.stack_tab_font_size.max(8);
+        vis.scale = effective_scale;
+        vis.needs_repaint = true;
+    } else if hicon != 0 {
+        unsafe {
+            let _ = DestroyIcon(HICON(hicon as *mut std::ffi::c_void));
+        }
+    }
+
     if let Ok(mut guard) = ACTIVE_TAB_DRAG.lock() {
         *guard = Some(ActiveTabDrag {
             desktop,
@@ -750,9 +954,13 @@ pub fn start_stack_tab_drag(
             excluded_rects,
             accent_rgb: config.stack_tab_active_bg_rgb,
             hovered_target: None,
+            ghost_size,
+            ghost_grab_offset,
+            ghost_pos: None,
             started_at: Instant::now(),
         });
     } else {
+        clear_drag_ghost_icon();
         return Ok(());
     }
 
@@ -788,6 +996,8 @@ pub fn finish_stack_tab_drag(app: tauri::AppHandle, hwnd: isize) {
 
     IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
     post_hide_drop_overlay();
+    post_hide_drag_ghost();
+    clear_drag_ghost_icon();
     emit_tab_drag_end();
 
     let mut pt = POINT::default();
@@ -804,40 +1014,9 @@ pub fn cancel_stack_tab_drag() {
     cancel_tab_drag();
 }
 
-// ─── Native Win32 Drop-Target Highlight Overlay ─────────────────────────────
+// ─── Native Win32 Drop-Target Highlight & Tab Drag Ghost Overlays ───────────
 
-/// Create the click-through layered overlay window on the `spacing_resize` message-loop thread.
-pub unsafe fn init_drop_overlay() {
-    let class_name = w!("tile_wm_tab_drop_overlay");
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(drop_overlay_wnd_proc),
-        hInstance: HINSTANCE::default(),
-        lpszClassName: class_name,
-        ..Default::default()
-    };
-    let _ = RegisterClassExW(&wc);
-
-    let Ok(hwnd) = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-        class_name,
-        w!(""),
-        WS_POPUP,
-        0,
-        0,
-        100,
-        100,
-        None,
-        None,
-        HINSTANCE::default(),
-        None,
-    ) else {
-        return;
-    };
-
-    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), DROP_OVERLAY_ALPHA, LWA_ALPHA);
-
+unsafe fn configure_overlay_dwm(hwnd: HWND) {
     let no_round: u32 = 1; // DWMWCP_DONOTROUND
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -852,16 +1031,82 @@ pub unsafe fn init_drop_overlay() {
         &border_none as *const _ as *const std::ffi::c_void,
         std::mem::size_of::<u32>() as u32,
     );
-
-    DROP_OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 }
 
-/// Destroy the drop-target overlay window on message-loop exit.
+/// Create the click-through layered overlay windows on the `spacing_resize` message-loop thread.
+pub unsafe fn init_drop_overlay() {
+    let class_name = w!("tile_wm_tab_drop_overlay");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(drop_overlay_wnd_proc),
+        hInstance: HINSTANCE::default(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    let _ = RegisterClassExW(&wc);
+
+    if let Ok(hwnd) = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        class_name,
+        w!(""),
+        WS_POPUP,
+        0,
+        0,
+        100,
+        100,
+        None,
+        None,
+        HINSTANCE::default(),
+        None,
+    ) {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), DROP_OVERLAY_ALPHA, LWA_ALPHA);
+        configure_overlay_dwm(hwnd);
+        DROP_OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    }
+
+    let ghost_class = w!("tile_wm_tab_drag_ghost");
+    let ghost_wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(drag_ghost_wnd_proc),
+        hInstance: HINSTANCE::default(),
+        lpszClassName: ghost_class,
+        ..Default::default()
+    };
+    let _ = RegisterClassExW(&ghost_wc);
+
+    if let Ok(ghost_hwnd) = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        ghost_class,
+        w!(""),
+        WS_POPUP,
+        0,
+        0,
+        160,
+        28,
+        None,
+        None,
+        HINSTANCE::default(),
+        None,
+    ) {
+        let _ = SetLayeredWindowAttributes(ghost_hwnd, COLORREF(0), DRAG_GHOST_ALPHA, LWA_ALPHA);
+        configure_overlay_dwm(ghost_hwnd);
+        DRAG_GHOST_HWND.store(ghost_hwnd.0 as isize, Ordering::SeqCst);
+    }
+}
+
+/// Destroy the drop-target and drag-ghost overlay windows on message-loop exit.
 pub unsafe fn destroy_drop_overlay() {
     let raw = DROP_OVERLAY_HWND.swap(0, Ordering::SeqCst);
     if raw != 0 {
         let _ = DestroyWindow(HWND(raw as *mut std::ffi::c_void));
     }
+    let ghost_raw = DRAG_GHOST_HWND.swap(0, Ordering::SeqCst);
+    if ghost_raw != 0 {
+        let _ = DestroyWindow(HWND(ghost_raw as *mut std::ffi::c_void));
+    }
+    clear_drag_ghost_icon();
 }
 
 fn post_show_drop_overlay() {
@@ -885,6 +1130,34 @@ fn post_hide_drop_overlay() {
             let _ = PostMessageW(
                 HWND(raw as *mut std::ffi::c_void),
                 WM_APP_HIDE_DROP_OVERLAY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn post_show_or_move_drag_ghost() {
+    let raw = DRAG_GHOST_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut std::ffi::c_void),
+                WM_APP_SHOW_OR_MOVE_DRAG_GHOST,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn post_hide_drag_ghost() {
+    let raw = DRAG_GHOST_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut std::ffi::c_void),
+                WM_APP_HIDE_DRAG_GHOST,
                 WPARAM(0),
                 LPARAM(0),
             );
@@ -920,6 +1193,23 @@ unsafe extern "system" fn drop_overlay_wnd_proc(
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = InvalidateRect(hwnd, None, true);
+
+            // Keep the floating tab ghost above the drop-target highlight overlay
+            let ghost_raw = DRAG_GHOST_HWND.load(Ordering::Relaxed);
+            if ghost_raw != 0 {
+                let ghost = HWND(ghost_raw as *mut std::ffi::c_void);
+                if IsWindowVisible(ghost).as_bool() {
+                    let _ = SetWindowPos(
+                        ghost,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
             LRESULT(0)
         }
         WM_APP_HIDE_DROP_OVERLAY => {
@@ -953,6 +1243,144 @@ unsafe extern "system" fn drop_overlay_wnd_proc(
                     let _ = FrameRect(hdc, &frame_rc, border_brush);
                 }
                 let _ = DeleteObject(border_brush);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+unsafe extern "system" fn drag_ghost_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_SHOW_OR_MOVE_DRAG_GHOST => {
+            let (x, y, w, h, repaint) = match DRAG_GHOST_VISUAL.lock() {
+                Ok(mut v) => {
+                    let rp = v.needs_repaint;
+                    v.needs_repaint = false;
+                    (v.x, v.y, v.width.max(1), v.height.max(1), rp)
+                }
+                Err(_) => return LRESULT(0),
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if repaint {
+                let _ = InvalidateRect(hwnd, None, true);
+            }
+            LRESULT(0)
+        }
+        WM_APP_HIDE_DRAG_GHOST => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                if let Ok(vis) = DRAG_GHOST_VISUAL.lock() {
+                    let scale = vis.scale.max(0.5);
+                    let bg_brush = CreateSolidBrush(rgb_to_colorref(vis.bg_rgb));
+                    let _ = FillRect(hdc, &rc, bg_brush);
+                    let _ = DeleteObject(bg_brush);
+
+                    let border_rgb = [
+                        ((vis.bg_rgb[0] as u16 + vis.fg_rgb[0] as u16) / 2) as u8,
+                        ((vis.bg_rgb[1] as u16 + vis.fg_rgb[1] as u16) / 2) as u8,
+                        ((vis.bg_rgb[2] as u16 + vis.fg_rgb[2] as u16) / 2) as u8,
+                    ];
+                    let border_brush = CreateSolidBrush(rgb_to_colorref(border_rgb));
+                    let _ = FrameRect(hdc, &rc, border_brush);
+                    let _ = DeleteObject(border_brush);
+
+                    let top_h = (2.0 * scale).round().max(2.0) as i32;
+                    let top_rc = RECT {
+                        left: rc.left,
+                        top: rc.top,
+                        right: rc.right,
+                        bottom: (rc.top + top_h).min(rc.bottom),
+                    };
+                    let accent_brush = CreateSolidBrush(rgb_to_colorref(vis.accent_rgb));
+                    let _ = FillRect(hdc, &top_rc, accent_brush);
+                    let _ = DeleteObject(accent_brush);
+
+                    let pad_x = (8.0 * scale).round().max(4.0) as i32;
+                    let gap = (6.0 * scale).round().max(3.0) as i32;
+                    let icon_sz = (14.0 * scale).round().max(12.0) as i32;
+                    let content_left = rc.left + pad_x;
+                    let content_right = (rc.right - pad_x).max(content_left);
+
+                    let mut text_left = content_left;
+                    if vis.hicon != 0 && content_right - content_left >= icon_sz {
+                        let icon_y = rc.top + ((rc.bottom - rc.top - icon_sz) / 2).max(0);
+                        let _ = DrawIconEx(
+                            hdc,
+                            content_left,
+                            icon_y,
+                            HICON(vis.hicon as *mut std::ffi::c_void),
+                            icon_sz,
+                            icon_sz,
+                            0,
+                            None,
+                            DI_NORMAL,
+                        );
+                        text_left = (content_left + icon_sz + gap).min(content_right);
+                    }
+
+                    if !vis.title.is_empty() && content_right > text_left {
+                        let _ = SetBkMode(hdc, TRANSPARENT);
+                        let _ = SetTextColor(hdc, rgb_to_colorref(vis.fg_rgb));
+                        let font_h =
+                            -((vis.font_size.max(8) as f64 * scale).round().max(10.0) as i32);
+                        let hfont = CreateFontW(
+                            font_h,
+                            0,
+                            0,
+                            0,
+                            FW_SEMIBOLD.0 as i32,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET.0 as u32,
+                            OUT_DEFAULT_PRECIS.0 as u32,
+                            CLIP_DEFAULT_PRECIS.0 as u32,
+                            CLEARTYPE_QUALITY.0 as u32,
+                            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                            w!("Segoe UI"),
+                        );
+                        let old_font = SelectObject(hdc, hfont);
+                        let mut text_rc = RECT {
+                            left: text_left,
+                            top: rc.top + (top_h / 2),
+                            right: content_right,
+                            bottom: rc.bottom,
+                        };
+                        let mut wide: Vec<u16> = vis.title.encode_utf16().collect();
+                        let _ = DrawTextW(
+                            hdc,
+                            &mut wide,
+                            &mut text_rc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        let _ = SelectObject(hdc, old_font);
+                        let _ = DeleteObject(hfont);
+                    }
+                }
             }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1045,5 +1473,35 @@ mod tests {
             find_tab_drop_candidate(&candidates, &excluded, 1200, 555),
             None
         );
+    }
+
+    #[test]
+    fn compute_tab_ghost_geometry_uses_measured_tab_size_and_clamps_grab_offset() {
+        let bar_rect = (10, 40, 945, 28);
+
+        // Uses exact tab dimensions & grab offset when provided
+        assert_eq!(
+            compute_tab_ghost_geometry(bar_rect, 3, 240, Some(180), Some(28), Some(42), Some(14)),
+            ((180, 28), (42, 14))
+        );
+
+        // Clamps out-of-bounds grab offset inside the tab
+        assert_eq!(
+            compute_tab_ghost_geometry(bar_rect, 3, 240, Some(180), Some(28), Some(500), Some(-4)),
+            ((180, 28), (180, 0))
+        );
+
+        // Falls back to estimated tab width / height and centered grab offset when omitted
+        assert_eq!(
+            compute_tab_ghost_geometry(bar_rect, 2, 240, None, None, None, None),
+            ((240, 28), (120, 14))
+        );
+        assert_eq!(
+            compute_tab_ghost_geometry(bar_rect, 10, 240, None, None, None, None),
+            ((94, 28), (47, 14))
+        );
+
+        // Ghost origin tracks cursor minus grab offset
+        assert_eq!(compute_tab_ghost_origin(600, 300, (42, 14)), (558, 286));
     }
 }

@@ -1,13 +1,13 @@
+use tauri::{Emitter, Manager};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::Win32::System::Threading::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::Graphics::Dwm::DwmGetWindowAttribute;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Shell::*;
 use windows::Win32::Storage::Packaging::Appx::*;
-use windows::core::{w, PWSTR, PCWSTR};
-use tauri::{Emitter, Manager};
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Windows レジストリから現在の仮想デスクトップ番号（1-based）を取得する。
 /// レジストリキー:
@@ -18,15 +18,7 @@ pub fn get_current_desktop_number() -> Option<i32> {
     unsafe {
         let mut key = HKEY::default();
         let path = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            path,
-            0,
-            KEY_READ,
-            &mut key,
-        )
-        .is_err()
-        {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &mut key).is_err() {
             return None;
         }
 
@@ -73,7 +65,10 @@ pub fn get_current_desktop_number() -> Option<i32> {
                 .chunks_exact(2)
                 .map(|chunk| u16::from_ne_bytes([chunk[0], chunk[1]]))
                 .collect::<Vec<u16>>();
-            let len = u16_chars.iter().position(|&x| x == 0).unwrap_or(u16_chars.len());
+            let len = u16_chars
+                .iter()
+                .position(|&x| x == 0)
+                .unwrap_or(u16_chars.len());
             let guid_str = String::from_utf16_lossy(&u16_chars[..len]);
             let bin = parse_guid_string(&guid_str);
             if bin.is_none() {
@@ -289,7 +284,9 @@ unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BO
 
     let mut title_buf = [0u16; 512];
     let len = GetWindowTextW(hwnd, &mut title_buf);
-    let title = String::from_utf16_lossy(&title_buf[..len as usize]).trim().to_string();
+    let title = String::from_utf16_lossy(&title_buf[..len as usize])
+        .trim()
+        .to_string();
     if title.is_empty() {
         return TRUE;
     }
@@ -301,7 +298,12 @@ unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BO
         if let Ok(proc) = handle {
             let mut buf = [0u16; 260];
             let mut size = buf.len() as u32;
-            let _ = QueryFullProcessImageNameW(proc, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut size);
+            let _ = QueryFullProcessImageNameW(
+                proc,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            );
             let _ = CloseHandle(proc);
             let path = String::from_utf16_lossy(&buf[..size as usize]);
             std::path::Path::new(&path)
@@ -387,12 +389,17 @@ fn hicon_to_bmp_base64(hicon: HICON) -> Option<String> {
         if GetIconInfo(hicon, &mut icon_info).is_err() {
             return None;
         }
-        
+
         let mut res = None;
         let hdc = CreateCompatibleDC(None);
         if !hdc.is_invalid() {
             let mut bmp = BITMAP::default();
-            if GetObjectW(icon_info.hbmColor, std::mem::size_of::<BITMAP>() as i32, Some(&mut bmp as *mut _ as *mut _)) != 0 {
+            if GetObjectW(
+                icon_info.hbmColor,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut _ as *mut _),
+            ) != 0
+            {
                 let width = bmp.bmWidth;
                 let height = bmp.bmHeight;
                 let mut bmi = BITMAPINFO {
@@ -408,7 +415,16 @@ fn hicon_to_bmp_base64(hicon: HICON) -> Option<String> {
                     ..Default::default()
                 };
                 let mut buffer = vec![0u8; (width * height * 4) as usize];
-                if GetDIBits(hdc, icon_info.hbmColor, 0, height as u32, Some(buffer.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS) != 0 {
+                if GetDIBits(
+                    hdc,
+                    icon_info.hbmColor,
+                    0,
+                    height as u32,
+                    Some(buffer.as_mut_ptr() as *mut _),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                ) != 0
+                {
                     let file_header_size = std::mem::size_of::<BITMAPFILEHEADER>();
                     let info_header_size = std::mem::size_of::<BITMAPINFOHEADER>();
                     let total_size = file_header_size + info_header_size + buffer.len();
@@ -420,12 +436,21 @@ fn hicon_to_bmp_base64(hicon: HICON) -> Option<String> {
                         bfReserved2: 0,
                         bfOffBits: (file_header_size + info_header_size) as u32,
                     };
-                    let file_header_bytes = std::slice::from_raw_parts(&file_header as *const _ as *const u8, file_header_size);
+                    let file_header_bytes = std::slice::from_raw_parts(
+                        &file_header as *const _ as *const u8,
+                        file_header_size,
+                    );
                     bmp_file.extend_from_slice(file_header_bytes);
-                    let info_header_bytes = std::slice::from_raw_parts(&bmi.bmiHeader as *const _ as *const u8, info_header_size);
+                    let info_header_bytes = std::slice::from_raw_parts(
+                        &bmi.bmiHeader as *const _ as *const u8,
+                        info_header_size,
+                    );
                     bmp_file.extend_from_slice(info_header_bytes);
                     bmp_file.extend_from_slice(&buffer);
-                    res = Some(format!("data:image/bmp;base64,{}", base64_encode(&bmp_file)));
+                    res = Some(format!(
+                        "data:image/bmp;base64,{}",
+                        base64_encode(&bmp_file)
+                    ));
                 }
             }
             let _ = DeleteDC(hdc);
@@ -682,11 +707,8 @@ fn get_package_install_path(full_name: &str) -> Option<std::path::PathBuf> {
     let wide: Vec<u16> = full_name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let mut length = 0u32;
-        let _ = GetPackagePathByFullName(
-            PCWSTR::from_raw(wide.as_ptr()),
-            &mut length,
-            PWSTR::null(),
-        );
+        let _ =
+            GetPackagePathByFullName(PCWSTR::from_raw(wide.as_ptr()), &mut length, PWSTR::null());
         if length == 0 {
             return None;
         }
@@ -714,7 +736,12 @@ fn parse_logo_paths_from_manifest(manifest_path: &std::path::Path) -> Vec<String
         None => return Vec::new(),
     };
     let mut paths = Vec::new();
-    for attr in &["Square44x44Logo", "Square150x150Logo", "Square310x310Logo", "Square71x71Logo"] {
+    for attr in &[
+        "Square44x44Logo",
+        "Square150x150Logo",
+        "Square310x310Logo",
+        "Square71x71Logo",
+    ] {
         let pattern = format!("{}=\"", attr);
         if let Some(start) = content.find(&pattern) {
             let value_start = start + pattern.len();
@@ -767,13 +794,11 @@ fn find_best_logo_file(
         }
     }
 
-    candidates.sort_by(|a, b| {
-        match (a.0, b.0) {
-            (0, 0) => std::cmp::Ordering::Equal,
-            (0, _) => std::cmp::Ordering::Greater,
-            (_, 0) => std::cmp::Ordering::Less,
-            (x, y) => y.cmp(&x),
-        }
+    candidates.sort_by(|a, b| match (a.0, b.0) {
+        (0, 0) => std::cmp::Ordering::Equal,
+        (0, _) => std::cmp::Ordering::Greater,
+        (_, 0) => std::cmp::Ordering::Less,
+        (x, y) => y.cmp(&x),
     });
 
     candidates.into_iter().next().map(|(_, path)| path)
@@ -782,8 +807,14 @@ fn find_best_logo_file(
 fn get_uwp_icon_base64(hwnd: HWND) -> Option<String> {
     let pid = get_uwp_process_id(hwnd).or_else(|| {
         let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
-        if pid != 0 { Some(pid) } else { None }
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0 {
+            Some(pid)
+        } else {
+            None
+        }
     })?;
 
     let package_name = get_package_name_for_pid(pid)?;
@@ -807,7 +838,10 @@ fn get_uwp_icon_base64(hwnd: HWND) -> Option<String> {
 
     if let Some(logo_file) = best {
         if let Ok(png_bytes) = std::fs::read(&logo_file) {
-            return Some(format!("data:image/png;base64,{}", base64_encode(&png_bytes)));
+            return Some(format!(
+                "data:image/png;base64,{}",
+                base64_encode(&png_bytes)
+            ));
         }
     }
     None
@@ -832,12 +866,17 @@ fn get_real_uwp_process_path(hwnd: HWND, frame_host_pid: u32) -> Option<String> 
             Some(enum_child_windows_callback),
             LPARAM(&mut real_pid as *mut u32 as isize),
         );
-        
+
         if real_pid != frame_host_pid && real_pid > 0 {
             if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, real_pid) {
                 let mut buf = [0u16; 260];
                 let mut size = buf.len() as u32;
-                let _ = QueryFullProcessImageNameW(proc, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut size);
+                let _ = QueryFullProcessImageNameW(
+                    proc,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                );
                 let _ = CloseHandle(proc);
                 return Some(String::from_utf16_lossy(&buf[..size as usize]));
             }
@@ -860,7 +899,9 @@ unsafe extern "system" fn enum_all_windows_callback(hwnd: HWND, lparam: LPARAM) 
 
     let mut title_buf = [0u16; 512];
     let len = GetWindowTextW(hwnd, &mut title_buf);
-    let title = String::from_utf16_lossy(&title_buf[..len as usize]).trim().to_string();
+    let title = String::from_utf16_lossy(&title_buf[..len as usize])
+        .trim()
+        .to_string();
     if title.is_empty() {
         return TRUE;
     }
@@ -873,7 +914,12 @@ unsafe extern "system" fn enum_all_windows_callback(hwnd: HWND, lparam: LPARAM) 
         if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             let mut buf = [0u16; 260];
             let mut size = buf.len() as u32;
-            let _ = QueryFullProcessImageNameW(proc, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut size);
+            let _ = QueryFullProcessImageNameW(
+                proc,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            );
             let _ = CloseHandle(proc);
             process_path = String::from_utf16_lossy(&buf[..size as usize]);
             process_name = std::path::Path::new(&process_path)
@@ -947,7 +993,9 @@ pub fn get_all_desktops_apps() -> std::collections::HashMap<i32, Vec<DesktopApp>
                     if icon_base64.is_none() && !process_path.is_empty() {
                         if let Some(hicon) = get_process_icon(&process_path) {
                             icon_base64 = hicon_to_bmp_base64(hicon);
-                            unsafe { let _ = DestroyIcon(hicon); }
+                            unsafe {
+                                let _ = DestroyIcon(hicon);
+                            }
                         }
                     }
 
@@ -1011,6 +1059,49 @@ pub fn get_hwnd_icon_base64(hwnd_raw: isize) -> Option<String> {
     None
 }
 
+/// Extract an owned Win32 `HICON` (caller must destroy with `DestroyIcon`) for `hwnd_raw`.
+pub fn get_hwnd_hicon_owned(hwnd_raw: isize) -> Option<isize> {
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        if let Some(hicon) = get_window_icon(hwnd) {
+            if let Ok(copied) = CopyIcon(hicon) {
+                if !copied.is_invalid() {
+                    return Some(copied.0 as isize);
+                }
+            }
+        }
+        let mut pid = get_uwp_process_id(hwnd).unwrap_or(0);
+        if pid == 0 {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid > 0 {
+            if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut buf = [0u16; 260];
+                let mut size = buf.len() as u32;
+                let _ = QueryFullProcessImageNameW(
+                    proc,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                );
+                let _ = CloseHandle(proc);
+                let path = String::from_utf16_lossy(&buf[..size as usize]);
+                if !path.is_empty() {
+                    if let Some(hicon) = get_process_icon(&path) {
+                        if !hicon.is_invalid() {
+                            return Some(hicon.0 as isize);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[derive(serde::Serialize, Clone)]
 pub struct ThumbnailData {
     pub width: i32,
@@ -1050,17 +1141,7 @@ pub fn capture_screen_thumbnail(target_width: i32) -> Result<ThumbnailData, Stri
 
         let h_old = SelectObject(hdc_mem, h_bitmap);
 
-        let success = BitBlt(
-            hdc_mem,
-            0,
-            0,
-            width,
-            height,
-            hdc_screen,
-            0,
-            0,
-            SRCCOPY,
-        );
+        let success = BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, SRCCOPY);
 
         if success.is_err() {
             SelectObject(hdc_mem, h_old);
@@ -1124,9 +1205,9 @@ pub fn capture_screen_thumbnail(target_width: i32) -> Result<ThumbnailData, Stri
 
                 if src_idx + 3 < buf.len() {
                     // BGRA から RGBA へ変換
-                    dst_rgba[dst_idx]     = buf[src_idx + 2]; // R
+                    dst_rgba[dst_idx] = buf[src_idx + 2]; // R
                     dst_rgba[dst_idx + 1] = buf[src_idx + 1]; // G
-                    dst_rgba[dst_idx + 2] = buf[src_idx];     // B
+                    dst_rgba[dst_idx + 2] = buf[src_idx]; // B
                     dst_rgba[dst_idx + 3] = buf[src_idx + 3]; // A
                 }
             }
@@ -1148,12 +1229,24 @@ mod tests {
     fn desktop_app_list_only_excludes_internal_hosts_not_user_excludes() {
         assert!(is_desktop_app_list_excluded("tile_wm.exe", "tile_wm"));
         assert!(is_desktop_app_list_excluded("TILE_WM.EXE", "tile_wm"));
-        assert!(is_desktop_app_list_excluded("ApplicationFrameHost.exe", "Settings"));
-        assert!(is_desktop_app_list_excluded("ShellExperienceHost.exe", "PopupHost"));
+        assert!(is_desktop_app_list_excluded(
+            "ApplicationFrameHost.exe",
+            "Settings"
+        ));
+        assert!(is_desktop_app_list_excluded(
+            "ShellExperienceHost.exe",
+            "PopupHost"
+        ));
 
         // Windows matching user exclude_processes / exclude_titles must still appear
-        assert!(!is_desktop_app_list_excluded("AutoHotkeyUX.exe", "My Script"));
-        assert!(!is_desktop_app_list_excluded("explorer.exe", "foo.txt のプロパティ"));
+        assert!(!is_desktop_app_list_excluded(
+            "AutoHotkeyUX.exe",
+            "My Script"
+        ));
+        assert!(!is_desktop_app_list_excluded(
+            "explorer.exe",
+            "foo.txt のプロパティ"
+        ));
         assert!(!is_desktop_app_list_excluded("charmap.exe", "文字コード表"));
     }
 }
