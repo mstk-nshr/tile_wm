@@ -1,14 +1,66 @@
 //! Floating tab-bar window positioned at the top edge of the main tiled window
 //! when leftover windows are stacked underneath it.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, FrameRect, InvalidateRect,
+    PAINTSTRUCT,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::commands;
+use crate::desktop;
 use crate::tiling::TilingMode;
 use crate::AppState;
+
+const WM_APP_SHOW_DROP_OVERLAY: u32 = WM_APP + 11;
+const WM_APP_HIDE_DROP_OVERLAY: u32 = WM_APP + 12;
+const DROP_OVERLAY_ALPHA: u8 = 85;
+const TAB_DRAG_SAFETY_TIMEOUT: Duration = Duration::from_secs(30);
+
+static TAB_DRAG_APP_HANDLE: OnceLock<Mutex<tauri::AppHandle>> = OnceLock::new();
+static DROP_OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static IS_TAB_DRAGGING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabDropCandidate {
+    pub hwnd: isize,
+    pub rect: (i32, i32, i32, i32),
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTabDrag {
+    desktop: i32,
+    source_hwnd: isize,
+    candidates: Vec<TabDropCandidate>,
+    excluded_rects: Vec<(i32, i32, i32, i32)>,
+    accent_rgb: [u8; 3],
+    hovered_target: Option<isize>,
+    started_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct DropOverlayVisual {
+    rect: (i32, i32, i32, i32),
+    accent_rgb: [u8; 3],
+}
+
+static ACTIVE_TAB_DRAG: Mutex<Option<ActiveTabDrag>> = Mutex::new(None);
+
+static DROP_OVERLAY_VISUAL: Mutex<DropOverlayVisual> = Mutex::new(DropOverlayVisual {
+    rect: (0, 0, 100, 100),
+    accent_rgb: [53, 155, 234],
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StackWindowItem {
@@ -37,6 +89,7 @@ pub struct StackState {
 /// backgrounds remain transparent even after clicking/activating the window.
 /// Only sets Windows 11's DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE to suppress the 1px border.
 pub fn init_stack_bar(app: &tauri::AppHandle) {
+    let _ = TAB_DRAG_APP_HANDLE.set(Mutex::new(app.clone()));
     if let Some(win) = app.get_webview_window("stack_bar") {
         if let Ok(hwnd_raw) = win.hwnd() {
             let hwnd = HWND(hwnd_raw.0);
@@ -93,15 +146,28 @@ fn position_and_show(win: &tauri::WebviewWindow, bar_rect: (i32, i32, i32, i32))
 }
 
 /// Update (show/reposition/emit) or clear/hide the stack tab-bar for the given desktop.
-pub fn update_stack_bar(
-    app: &tauri::AppHandle,
-    desktop: i32,
-    stack_state: Option<StackState>,
-) {
+pub fn update_stack_bar(app: &tauri::AppHandle, desktop: i32, stack_state: Option<StackState>) {
     let state = app.state::<AppState>();
 
     match stack_state {
         Some(st) if st.windows.len() >= 2 => {
+            // Cancel an active tab drag if its source window left the stack
+            if IS_TAB_DRAGGING.load(Ordering::Relaxed) {
+                let still_in_stack = ACTIVE_TAB_DRAG
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref().map(|d| {
+                            d.desktop == desktop
+                                && st.windows.iter().any(|w| w.hwnd == d.source_hwnd)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !still_in_stack {
+                    cancel_tab_drag();
+                }
+            }
+
             let bar_rect = st.bar_rect;
             {
                 let mut stacks = state.stack_states.lock().unwrap();
@@ -125,6 +191,7 @@ pub fn update_stack_bar(
 
 /// Hide the stack tab-bar window if it exists.
 pub fn hide_stack_bar(app: &tauri::AppHandle) {
+    cancel_tab_drag();
     if let Some(win) = app.get_webview_window("stack_bar") {
         let _ = win.hide();
     }
@@ -132,6 +199,7 @@ pub fn hide_stack_bar(app: &tauri::AppHandle) {
 
 /// Synchronize the stack tab-bar visibility and contents when switching virtual desktops.
 pub fn sync_stack_bar_for_desktop(app: &tauri::AppHandle, desktop: i32) {
+    cancel_tab_drag();
     let state = app.state::<AppState>();
     let mode = state
         .tiling_modes
@@ -368,6 +436,531 @@ pub fn close_stack_window(hwnd: isize) {
     }
 }
 
+// ─── Tab Drag-and-Drop Swap ─────────────────────────────────────────────────
+
+fn rect_contains(rect: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3
+}
+
+/// Pure helper: find the frontmost non-stacked candidate window under `(x, y)`
+/// unless `(x, y)` falls inside an excluded UI rectangle (e.g. `stack_bar` or `tile_wm` taskbar).
+pub fn find_tab_drop_candidate<'a>(
+    candidates: &'a [TabDropCandidate],
+    excluded_rects: &[(i32, i32, i32, i32)],
+    x: i32,
+    y: i32,
+) -> Option<&'a TabDropCandidate> {
+    if excluded_rects.iter().any(|&r| rect_contains(r, x, y)) {
+        return None;
+    }
+    candidates.iter().find(|c| rect_contains(c.rect, x, y))
+}
+
+/// Returns true while a stack tab drag session is actively in progress.
+pub fn is_tab_dragging() -> bool {
+    if !IS_TAB_DRAGGING.load(Ordering::Relaxed) {
+        return false;
+    }
+    if let Ok(mut guard) = ACTIVE_TAB_DRAG.lock() {
+        if let Some(ref drag) = *guard {
+            if drag.started_at.elapsed() > TAB_DRAG_SAFETY_TIMEOUT {
+                *guard = None;
+                IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
+                post_hide_drop_overlay();
+                emit_tab_drag_end();
+                return false;
+            }
+            return true;
+        }
+    }
+    IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
+    false
+}
+
+/// Cancel an active tab drag (e.g. via Esc key, right-click, or desktop switch).
+pub fn cancel_tab_drag() -> bool {
+    if !IS_TAB_DRAGGING.load(Ordering::Relaxed) {
+        return false;
+    }
+    let had_drag = if let Ok(mut guard) = ACTIVE_TAB_DRAG.lock() {
+        guard.take().is_some()
+    } else {
+        false
+    };
+    IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
+    if had_drag {
+        post_hide_drop_overlay();
+        emit_tab_drag_end();
+    }
+    had_drag
+}
+
+/// Update drop target highlight overlay while dragging a tab across the screen.
+pub fn handle_tab_drag_move(pt: POINT) {
+    let action = {
+        let mut guard = match ACTIVE_TAB_DRAG.try_lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(ref mut drag) = *guard else {
+            IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
+            return;
+        };
+
+        let next_cand =
+            find_tab_drop_candidate(&drag.candidates, &drag.excluded_rects, pt.x, pt.y).cloned();
+        let next_hwnd = next_cand.as_ref().map(|c| c.hwnd);
+        if next_hwnd == drag.hovered_target {
+            return;
+        }
+        drag.hovered_target = next_hwnd;
+        next_cand.map(|c| (c.rect, drag.accent_rgb))
+    };
+
+    match action {
+        Some((rect, accent_rgb)) => {
+            if let Ok(mut vis) = DROP_OVERLAY_VISUAL.try_lock() {
+                vis.rect = rect;
+                vis.accent_rgb = accent_rgb;
+            }
+            post_show_drop_overlay();
+        }
+        None => {
+            post_hide_drop_overlay();
+        }
+    }
+}
+
+/// Complete a tab drag when `WM_LBUTTONUP` is observed by the global mouse hook.
+pub fn handle_tab_drag_drop(pt: POINT) {
+    let completed = {
+        let mut guard = match ACTIVE_TAB_DRAG.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
+                post_hide_drop_overlay();
+                emit_tab_drag_end();
+                return;
+            }
+        };
+        guard.take()
+    };
+
+    IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
+    post_hide_drop_overlay();
+    emit_tab_drag_end();
+
+    let Some(drag) = completed else {
+        return;
+    };
+
+    let Some(app_handle) = get_app_handle() else {
+        return;
+    };
+
+    std::thread::spawn(move || {
+        complete_tab_drop(&app_handle, drag.source_hwnd, (pt.x, pt.y));
+    });
+}
+
+fn get_app_handle() -> Option<tauri::AppHandle> {
+    TAB_DRAG_APP_HANDLE
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+}
+
+fn emit_tab_drag_end() {
+    if let Some(app) = get_app_handle() {
+        if let Some(win) = app.get_webview_window("stack_bar") {
+            let _ = win.emit("stack-tab-drag-end", ());
+        }
+    }
+}
+
+fn is_primary_mouse_button_down() -> bool {
+    unsafe {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let vk = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+        (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+fn collect_excluded_ui_rects(app: &tauri::AppHandle) -> Vec<(i32, i32, i32, i32)> {
+    let mut rects = Vec::new();
+    for (_, win) in app.webview_windows() {
+        if let Ok(hwnd_raw) = win.hwnd() {
+            let hwnd = HWND(hwnd_raw.0);
+            unsafe {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let mut r = RECT::default();
+                    if GetWindowRect(hwnd, &mut r).is_ok() {
+                        rects.push((r.left, r.top, r.right, r.bottom));
+                    }
+                }
+            }
+        }
+    }
+    rects
+}
+
+fn is_cursor_blocked_by_ui_or_topmost(pt: POINT) -> bool {
+    unsafe {
+        let win_at_pt = WindowFromPoint(pt);
+        if win_at_pt.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(win_at_pt, GA_ROOT);
+        let root = if !root.is_invalid() { root } else { win_at_pt };
+
+        // Never drop through tile_wm's own UI windows (stack_bar, main taskbar, menu, etc.)
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        if pid == std::process::id() {
+            return true;
+        }
+
+        // Never drop onto topmost overlays (Windows taskbar, Start menu, notifications)
+        let ex_style = GetWindowLongW(root, GWL_EXSTYLE);
+        if (ex_style & (WS_EX_TOPMOST.0 as i32)) != 0 {
+            return true;
+        }
+
+        // Never swap a tiled window hidden behind a maximized window
+        if IsZoomed(root).as_bool() {
+            return true;
+        }
+
+        false
+    }
+}
+
+fn complete_tab_drop(app: &tauri::AppHandle, source_hwnd: isize, drop_cursor: (i32, i32)) {
+    let state = app.state::<AppState>();
+    let desktop = *state.current_desktop.lock().unwrap();
+    let mode = state
+        .tiling_modes
+        .lock()
+        .unwrap()
+        .get(&desktop)
+        .copied()
+        .unwrap_or(TilingMode::Free);
+    if mode == TilingMode::Free {
+        return;
+    }
+
+    let stack_state = state.stack_states.lock().unwrap().get(&desktop).cloned();
+    let Some(ref st) = stack_state else {
+        return;
+    };
+    if st.windows.len() < 2 || !st.windows.iter().any(|w| w.hwnd == source_hwnd) {
+        return;
+    }
+
+    if is_cursor_blocked_by_ui_or_topmost(POINT {
+        x: drop_cursor.0,
+        y: drop_cursor.1,
+    }) {
+        return;
+    }
+
+    let config = state.config.lock().unwrap().clone();
+    let exclude_titles = config.effective_exclude_titles();
+    let tileable: Vec<desktop::WindowInfo> = desktop::get_visible_windows()
+        .into_iter()
+        .filter(|w| commands::is_tileable_window(w, &config, &exclude_titles))
+        .collect();
+
+    if !tileable.iter().any(|w| w.hwnd == source_hwnd) {
+        return;
+    }
+
+    if let Some(target_hwnd) =
+        crate::win_event::resolve_drop_target(source_hwnd, drop_cursor, &tileable, Some(st))
+    {
+        commands::swap_windows_internal(app, source_hwnd, target_hwnd);
+    }
+}
+
+#[tauri::command]
+pub fn start_stack_tab_drag(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    hwnd: isize,
+) -> Result<(), String> {
+    let _ = TAB_DRAG_APP_HANDLE.set(Mutex::new(app.clone()));
+    cancel_tab_drag();
+
+    let desktop = *state.current_desktop.lock().unwrap();
+    let mode = state
+        .tiling_modes
+        .lock()
+        .unwrap()
+        .get(&desktop)
+        .copied()
+        .unwrap_or(TilingMode::Free);
+    if mode == TilingMode::Free {
+        return Ok(());
+    }
+
+    let stack_state = state.stack_states.lock().unwrap().get(&desktop).cloned();
+    let Some(st) = stack_state else {
+        return Ok(());
+    };
+    if st.windows.len() < 2 || !st.windows.iter().any(|w| w.hwnd == hwnd) {
+        return Ok(());
+    }
+
+    // Handle ultra-fast drag-and-release before IPC arrived
+    if !is_primary_mouse_button_down() {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        emit_tab_drag_end();
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            complete_tab_drop(&app_clone, hwnd, (pt.x, pt.y));
+        });
+        return Ok(());
+    }
+
+    let stack_hwnds: HashSet<isize> = st.windows.iter().map(|w| w.hwnd).collect();
+    let config = state.config.lock().unwrap().clone();
+    let exclude_titles = config.effective_exclude_titles();
+    let candidates: Vec<TabDropCandidate> = desktop::get_visible_windows()
+        .into_iter()
+        .filter(|w| {
+            !w.is_minimized
+                && !stack_hwnds.contains(&w.hwnd)
+                && commands::is_tileable_window(w, &config, &exclude_titles)
+        })
+        .map(|w| TabDropCandidate {
+            hwnd: w.hwnd,
+            rect: w.rect,
+        })
+        .collect();
+
+    let excluded_rects = collect_excluded_ui_rects(&app);
+
+    if let Ok(mut guard) = ACTIVE_TAB_DRAG.lock() {
+        *guard = Some(ActiveTabDrag {
+            desktop,
+            source_hwnd: hwnd,
+            candidates,
+            excluded_rects,
+            accent_rgb: config.stack_tab_active_bg_rgb,
+            hovered_target: None,
+            started_at: Instant::now(),
+        });
+    } else {
+        return Ok(());
+    }
+
+    IS_TAB_DRAGGING.store(true, Ordering::Relaxed);
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    handle_tab_drag_move(pt);
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn finish_stack_tab_drag(app: tauri::AppHandle, hwnd: isize) {
+    if !IS_TAB_DRAGGING.load(Ordering::Relaxed) {
+        return;
+    }
+    let completed = {
+        let mut guard = match ACTIVE_TAB_DRAG.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        match guard.as_ref() {
+            Some(d) if d.source_hwnd == hwnd => guard.take(),
+            _ => None,
+        }
+    };
+    let Some(drag) = completed else {
+        return;
+    };
+
+    IS_TAB_DRAGGING.store(false, Ordering::Relaxed);
+    post_hide_drop_overlay();
+    emit_tab_drag_end();
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    std::thread::spawn(move || {
+        complete_tab_drop(&app, drag.source_hwnd, (pt.x, pt.y));
+    });
+}
+
+#[tauri::command]
+pub fn cancel_stack_tab_drag() {
+    cancel_tab_drag();
+}
+
+// ─── Native Win32 Drop-Target Highlight Overlay ─────────────────────────────
+
+/// Create the click-through layered overlay window on the `spacing_resize` message-loop thread.
+pub unsafe fn init_drop_overlay() {
+    let class_name = w!("tile_wm_tab_drop_overlay");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(drop_overlay_wnd_proc),
+        hInstance: HINSTANCE::default(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    let _ = RegisterClassExW(&wc);
+
+    let Ok(hwnd) = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        class_name,
+        w!(""),
+        WS_POPUP,
+        0,
+        0,
+        100,
+        100,
+        None,
+        None,
+        HINSTANCE::default(),
+        None,
+    ) else {
+        return;
+    };
+
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), DROP_OVERLAY_ALPHA, LWA_ALPHA);
+
+    let no_round: u32 = 1; // DWMWCP_DONOTROUND
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWINDOWATTRIBUTE(33), // DWMWA_WINDOW_CORNER_PREFERENCE
+        &no_round as *const _ as *const std::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+    let border_none: u32 = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWINDOWATTRIBUTE(34), // DWMWA_BORDER_COLOR
+        &border_none as *const _ as *const std::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+
+    DROP_OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+}
+
+/// Destroy the drop-target overlay window on message-loop exit.
+pub unsafe fn destroy_drop_overlay() {
+    let raw = DROP_OVERLAY_HWND.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        let _ = DestroyWindow(HWND(raw as *mut std::ffi::c_void));
+    }
+}
+
+fn post_show_drop_overlay() {
+    let raw = DROP_OVERLAY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut std::ffi::c_void),
+                WM_APP_SHOW_DROP_OVERLAY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn post_hide_drop_overlay() {
+    let raw = DROP_OVERLAY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut std::ffi::c_void),
+                WM_APP_HIDE_DROP_OVERLAY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+fn rgb_to_colorref(rgb: [u8; 3]) -> COLORREF {
+    COLORREF((rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16))
+}
+
+unsafe extern "system" fn drop_overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_SHOW_DROP_OVERLAY => {
+            let rect = match DROP_OVERLAY_VISUAL.lock() {
+                Ok(v) => v.rect,
+                Err(_) => return LRESULT(0),
+            };
+            let w = (rect.2 - rect.0).max(1);
+            let h = (rect.3 - rect.1).max(1);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                rect.0,
+                rect.1,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(hwnd, None, true);
+            LRESULT(0)
+        }
+        WM_APP_HIDE_DROP_OVERLAY => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let accent = DROP_OVERLAY_VISUAL
+                    .lock()
+                    .map(|v| v.accent_rgb)
+                    .unwrap_or([53, 155, 234]);
+                let fill_brush = CreateSolidBrush(rgb_to_colorref(accent));
+                let _ = FillRect(hdc, &rc, fill_brush);
+                let _ = DeleteObject(fill_brush);
+
+                let border_brush = CreateSolidBrush(rgb_to_colorref([255, 255, 255]));
+                for inset in 0..3 {
+                    let frame_rc = RECT {
+                        left: rc.left + inset,
+                        top: rc.top + inset,
+                        right: rc.right - inset,
+                        bottom: rc.bottom - inset,
+                    };
+                    let _ = FrameRect(hdc, &frame_rc, border_brush);
+                }
+                let _ = DeleteObject(border_brush);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,7 +981,10 @@ mod tests {
         // Unchanged titles -> returns false
         assert!(!apply_title_updates(
             &mut items,
-            &[(1, "Page A".to_string()), (2, "Editor - foo.rs".to_string())]
+            &[
+                (1, "Page A".to_string()),
+                (2, "Editor - foo.rs".to_string())
+            ]
         ));
 
         // Empty / whitespace title -> ignored, preserves existing title
@@ -398,9 +994,56 @@ mod tests {
         // Changed title -> updates and returns true
         assert!(apply_title_updates(
             &mut items,
-            &[(1, "Page B - Browser".to_string()), (2, "Editor - foo.rs".to_string())]
+            &[
+                (1, "Page B - Browser".to_string()),
+                (2, "Editor - foo.rs".to_string())
+            ]
         ));
         assert_eq!(items[0].title, "Page B - Browser");
         assert_eq!(items[1].title, "Editor - foo.rs");
+    }
+
+    #[test]
+    fn find_tab_drop_candidate_matches_frontmost_non_stacked_and_skips_excluded() {
+        let candidates = vec![
+            TabDropCandidate {
+                hwnd: 20,
+                rect: (965, 40, 1910, 550),
+            },
+            TabDropCandidate {
+                hwnd: 30,
+                rect: (965, 560, 1910, 1070),
+            },
+        ];
+        let excluded = vec![
+            (10, 40, 955, 68),    // stack_bar
+            (1000, 40, 1400, 80), // main taskbar overlapping top of candidate 20
+        ];
+
+        // Inside candidate 20 -> returns 20
+        assert_eq!(
+            find_tab_drop_candidate(&candidates, &excluded, 1500, 200).map(|c| c.hwnd),
+            Some(20)
+        );
+        // Inside candidate 30 -> returns 30
+        assert_eq!(
+            find_tab_drop_candidate(&candidates, &excluded, 1200, 700).map(|c| c.hwnd),
+            Some(30)
+        );
+        // Inside main stack area (not in candidates) -> None
+        assert_eq!(
+            find_tab_drop_candidate(&candidates, &excluded, 400, 300),
+            None
+        );
+        // Over tile_wm taskbar overlapping candidate 20 -> None
+        assert_eq!(
+            find_tab_drop_candidate(&candidates, &excluded, 1100, 60),
+            None
+        );
+        // Over gap between candidates -> None
+        assert_eq!(
+            find_tab_drop_candidate(&candidates, &excluded, 1200, 555),
+            None
+        );
     }
 }

@@ -66,6 +66,16 @@ body {
   font-weight: 600;
 }
 
+.stack-tab.dragging {
+  opacity: 0.55;
+  border-top-color: var(--tab-accent, rgba(255, 255, 255, 0.85));
+}
+
+body.tab-dragging,
+body.tab-dragging .stack-tab {
+  cursor: grabbing;
+}
+
 .stack-tab-icon {
   width: 14px;
   height: 14px;

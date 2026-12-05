@@ -41,9 +41,13 @@ pub struct AppState {
     pub stack_states: Mutex<HashMap<i32, stack_bar::StackState>>,
 }
 
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0, WAIT_ABANDONED};
-use windows::Win32::System::Threading::{CreateMutexW, CreateEventW, SetEvent, ResetEvent, WaitForSingleObject, INFINITE};
 use windows::core::w;
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, ResetEvent, SetEvent, WaitForSingleObject, INFINITE,
+};
 
 struct SendHandle(isize);
 unsafe impl Send for SendHandle {}
@@ -56,7 +60,9 @@ unsafe fn handle_single_instance() -> Result<(), windows::core::Error> {
     let mutex = CreateMutexW(None, false, w!("Local\\tile_wm_singleton_mutex"))?;
 
     if GetLastError() == ERROR_ALREADY_EXISTS {
-        println!("[tile_wm] Another instance of tile_wm is already running. Signaling it to exit...");
+        println!(
+            "[tile_wm] Another instance of tile_wm is already running. Signaling it to exit..."
+        );
         SetEvent(terminate_event)?;
 
         // Wait up to 5 seconds for the other instance to exit and release the mutex
@@ -64,7 +70,10 @@ unsafe fn handle_single_instance() -> Result<(), windows::core::Error> {
         if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
             println!("[tile_wm] Successfully acquired singleton mutex. Old instance exited.");
         } else {
-            println!("[tile_wm] Warning: Wait timed out or failed ({:?}). Continuing anyway.", wait_res);
+            println!(
+                "[tile_wm] Warning: Wait timed out or failed ({:?}). Continuing anyway.",
+                wait_res
+            );
         }
 
         // Reset the event so we don't immediately terminate ourselves when we listen
@@ -73,14 +82,13 @@ unsafe fn handle_single_instance() -> Result<(), windows::core::Error> {
 
     let terminate_event_send = SendHandle(terminate_event.0 as isize);
     // Spawn a listener thread to exit when the terminate event is signaled by a new instance
-    std::thread::spawn(move || {
-        unsafe {
-            let handle = windows::Win32::Foundation::HANDLE(terminate_event_send.0 as *mut std::ffi::c_void);
-            let wait_res = WaitForSingleObject(handle, INFINITE);
-            if wait_res == WAIT_OBJECT_0 {
-                println!("[tile_wm] Another instance started. Exiting...");
-                std::process::exit(0);
-            }
+    std::thread::spawn(move || unsafe {
+        let handle =
+            windows::Win32::Foundation::HANDLE(terminate_event_send.0 as *mut std::ffi::c_void);
+        let wait_res = WaitForSingleObject(handle, INFINITE);
+        if wait_res == WAIT_OBJECT_0 {
+            println!("[tile_wm] Another instance started. Exiting...");
+            std::process::exit(0);
         }
     });
 
@@ -220,6 +228,9 @@ pub fn run() {
             stack_bar::get_stack_state,
             stack_bar::select_stack_window,
             stack_bar::close_stack_window,
+            stack_bar::start_stack_tab_drag,
+            stack_bar::finish_stack_tab_drag,
+            stack_bar::cancel_stack_tab_drag,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

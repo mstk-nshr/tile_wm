@@ -1495,6 +1495,13 @@ mod tests {
         let res2 = compute_swap_plan(&mut order, 20, 30, 2, true);
         assert_eq!(res2, Some(Some(30)));
         assert_eq!(order, vec![10, 20, 30]);
+
+        // Case 3: Drag non-active stacked tab 40 onto regular 20 in 4-window stack [10, 20, 30, 40]
+        // -> 40 moves to regular slot 1, 20 moves to leftover slot 3 & becomes active in stack
+        let mut order4 = vec![10, 20, 30, 40];
+        let res3 = compute_swap_plan(&mut order4, 40, 20, 2, true);
+        assert_eq!(res3, Some(Some(20)));
+        assert_eq!(order4, vec![10, 40, 30, 20]);
     }
 
     #[test]
@@ -1520,10 +1527,16 @@ mod tests {
         let stack = vec![10, 30, 40];
 
         // Newly launched window (40) is in stack -> becomes active over prev_active (30)
-        assert_eq!(choose_active_stack_hwnd(&stack, Some(40), Some(30)), Some(40));
+        assert_eq!(
+            choose_active_stack_hwnd(&stack, Some(40), Some(30)),
+            Some(40)
+        );
 
         // Override is NOT in stack (e.g. landed in a sub-tile 20) -> preserves prev_active (30)
-        assert_eq!(choose_active_stack_hwnd(&stack, Some(20), Some(30)), Some(30));
+        assert_eq!(
+            choose_active_stack_hwnd(&stack, Some(20), Some(30)),
+            Some(30)
+        );
 
         // No override -> preserves prev_active (30)
         assert_eq!(choose_active_stack_hwnd(&stack, None, Some(30)), Some(30));

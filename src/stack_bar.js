@@ -3,6 +3,17 @@ import { listen } from "@tauri-apps/api/event";
 
 const tabBar = document.getElementById("tab-bar");
 
+const DRAG_THRESHOLD_PX = 6;
+let dragState = null;
+let suppressClickHwnd = null;
+
+function clearTabDragVisuals() {
+  document.body.classList.remove("tab-dragging");
+  for (const el of tabBar.querySelectorAll(".stack-tab.dragging")) {
+    el.classList.remove("dragging");
+  }
+}
+
 async function applyTheme() {
   try {
     const config = await invoke("get_config");
@@ -83,6 +94,12 @@ function renderTabs(stackState) {
     return;
   }
 
+  if (dragState && dragState.started) {
+    clearTabDragVisuals();
+    dragState = null;
+    invoke("cancel_stack_tab_drag").catch(() => { });
+  }
+
   const prevScrollLeft = tabBar.scrollLeft;
   tabBar.innerHTML = "";
 
@@ -112,11 +129,97 @@ function renderTabs(stackState) {
     titleSpan.textContent = win.title || procLabel || "Window";
     btn.appendChild(titleSpan);
 
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", async (e) => {
+      if (suppressClickHwnd === win.hwnd) {
+        suppressClickHwnd = null;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       try {
         await invoke("select_stack_window", { hwnd: win.hwnd });
       } catch (e) {
         console.error("select_stack_window failed:", e);
+      }
+    });
+
+    btn.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      dragState = {
+        hwnd: win.hwnd,
+        btn,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        started: false,
+        cancelled: false,
+      };
+      try {
+        btn.setPointerCapture(e.pointerId);
+      } catch (_) {
+        // Ignore if pointer capture is unavailable
+      }
+    });
+
+    btn.addEventListener("pointermove", (e) => {
+      if (!dragState || dragState.pointerId !== e.pointerId || dragState.hwnd !== win.hwnd) {
+        return;
+      }
+      if (!dragState.started) {
+        const dx = e.clientX - dragState.startX;
+        const dy = e.clientY - dragState.startY;
+        if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+        dragState.started = true;
+        suppressClickHwnd = win.hwnd;
+        btn.classList.add("dragging");
+        document.body.classList.add("tab-dragging");
+        invoke("start_stack_tab_drag", { hwnd: win.hwnd }).catch((err) => {
+          console.error("start_stack_tab_drag failed:", err);
+        });
+      }
+    });
+
+    const endPointerDrag = (e, isCancel) => {
+      if (!dragState || dragState.pointerId !== e.pointerId || dragState.hwnd !== win.hwnd) {
+        return;
+      }
+      const { started, cancelled } = dragState;
+      dragState = null;
+      try {
+        if (btn.hasPointerCapture(e.pointerId)) {
+          btn.releasePointerCapture(e.pointerId);
+        }
+      } catch (_) {
+        // Ignore
+      }
+      clearTabDragVisuals();
+
+      if (started) {
+        suppressClickHwnd = win.hwnd;
+        setTimeout(() => {
+          if (suppressClickHwnd === win.hwnd) {
+            suppressClickHwnd = null;
+          }
+        }, 120);
+        if (!cancelled) {
+          const cmd = isCancel ? "cancel_stack_tab_drag" : "finish_stack_tab_drag";
+          const args = isCancel ? undefined : { hwnd: win.hwnd };
+          invoke(cmd, args).catch(() => { });
+        }
+      }
+    };
+
+    btn.addEventListener("pointerup", (e) => endPointerDrag(e, false));
+    btn.addEventListener("pointercancel", (e) => endPointerDrag(e, true));
+    btn.addEventListener("lostpointercapture", (e) => {
+      if (!dragState || dragState.pointerId !== e.pointerId || dragState.hwnd !== win.hwnd) {
+        return;
+      }
+      const { started, cancelled } = dragState;
+      dragState = null;
+      clearTabDragVisuals();
+      if (started && !cancelled) {
+        invoke("cancel_stack_tab_drag").catch(() => { });
       }
     });
 
@@ -168,6 +271,14 @@ async function init() {
 
   await listen("config-updated", () => {
     applyTheme();
+  });
+
+  await listen("stack-tab-drag-end", () => {
+    clearTabDragVisuals();
+    if (dragState && dragState.started) {
+      dragState.cancelled = true;
+      suppressClickHwnd = dragState.hwnd;
+    }
   });
 }
 

@@ -25,9 +25,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::commands;
-use crate::tiling::{
-    self, SpacingAxis, SpacingDivider, TileRegion, TilingMode, MIN_TILE_WIDTH,
-};
+use crate::tiling::{self, SpacingAxis, SpacingDivider, TileRegion, TilingMode, MIN_TILE_WIDTH};
 use crate::AppState;
 
 const HC_ACTION: i32 = 0;
@@ -284,24 +282,19 @@ pub fn listen_spacing_drag_events(app_handle: tauri::AppHandle) {
             }
         };
         OVERLAY_HWND.store(overlay.0 as isize, Ordering::SeqCst);
+        crate::stack_bar::init_drop_overlay();
 
-        let hook = match SetWindowsHookExW(
-            WH_MOUSE_LL,
-            Some(mouse_hook_proc),
-            HINSTANCE::default(),
-            0,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!(
-                    "[tile_wm] SetWindowsHookExW(WH_MOUSE_LL) FAILED: {:?}",
-                    e
-                );
-                let _ = DestroyWindow(overlay);
-                OVERLAY_HWND.store(0, Ordering::SeqCst);
-                return;
-            }
-        };
+        let hook =
+            match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), HINSTANCE::default(), 0) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("[tile_wm] SetWindowsHookExW(WH_MOUSE_LL) FAILED: {:?}", e);
+                    crate::stack_bar::destroy_drop_overlay();
+                    let _ = DestroyWindow(overlay);
+                    OVERLAY_HWND.store(0, Ordering::SeqCst);
+                    return;
+                }
+            };
         println!("[tile_wm] WH_MOUSE_LL installed for inner-spacing drag-resize");
 
         let mut msg = MSG::default();
@@ -311,6 +304,7 @@ pub fn listen_spacing_drag_events(app_handle: tauri::AppHandle) {
         }
 
         let _ = UnhookWindowsHookEx(hook);
+        crate::stack_bar::destroy_drop_overlay();
         let _ = DestroyWindow(overlay);
         OVERLAY_HWND.store(0, Ordering::SeqCst);
         println!("[tile_wm] WH_MOUSE_LL unhooked");
@@ -396,6 +390,28 @@ unsafe extern "system" fn mouse_hook_proc(
     let info = *(l_param.0 as *const MSLLHOOKSTRUCT);
     let pt = info.pt;
 
+    // Fast path when actively dragging a stack_bar tab
+    if crate::stack_bar::is_tab_dragging() {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let up_msg = if swapped { WM_RBUTTONUP } else { WM_LBUTTONUP };
+        let cancel_msg = if swapped {
+            WM_LBUTTONDOWN
+        } else {
+            WM_RBUTTONDOWN
+        };
+        if msg == WM_MOUSEMOVE {
+            crate::stack_bar::handle_tab_drag_move(pt);
+            return CallNextHookEx(None, n_code, w_param, l_param);
+        } else if msg == up_msg {
+            crate::stack_bar::handle_tab_drag_drop(pt);
+            return CallNextHookEx(None, n_code, w_param, l_param);
+        } else if msg == cancel_msg {
+            crate::stack_bar::cancel_tab_drag();
+            return LRESULT(1);
+        }
+        return CallNextHookEx(None, n_code, w_param, l_param);
+    }
+
     // Fast path when actively dragging a spacing divider
     if IS_SPACING_DRAGGING.load(Ordering::Relaxed) {
         match msg {
@@ -427,8 +443,8 @@ unsafe extern "system" fn mouse_hook_proc(
 }
 
 unsafe fn try_start_spacing_drag(pt: POINT) -> bool {
-    // Do not intercept if a layout picker, menu, or titlebar drag is active
-    if crate::layout_picker::is_picker_shown() {
+    // Do not intercept if a layout picker, menu, tab drag, or titlebar drag is active
+    if crate::layout_picker::is_picker_shown() || crate::stack_bar::is_tab_dragging() {
         return false;
     }
     if let Some(app_mutex) = APP_HANDLE.get() {
@@ -437,12 +453,7 @@ unsafe fn try_start_spacing_drag(pt: POINT) -> bool {
             if state.is_dragging.load(Ordering::Relaxed) {
                 return false;
             }
-            if state
-                .menu_shown
-                .try_lock()
-                .map(|m| *m)
-                .unwrap_or(false)
-            {
+            if state.menu_shown.try_lock().map(|m| *m).unwrap_or(false) {
                 return false;
             }
         }

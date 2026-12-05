@@ -2,17 +2,16 @@ use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 use tauri::Manager;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::Win32::Graphics::Gdi::*;
 
 // ─── グローバル状態 ─────────────────────────────────────────────────────────
 
 static APP_HANDLE: OnceLock<Mutex<tauri::AppHandle>> = OnceLock::new();
 
 /// 自分の SendInput によるキーイベントを区別する
-static INJECTING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static INJECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // ─── KBDLLHOOKSTRUCT ────────────────────────────────────────────────────────
 
@@ -51,7 +50,10 @@ pub fn install_hotkey_hook(app_handle: tauri::AppHandle) {
         let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, hook_proc, hmod, 0) {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("[tile_wm] SetWindowsHookExW(WH_KEYBOARD_LL) FAILED: {:?}", e);
+                eprintln!(
+                    "[tile_wm] SetWindowsHookExW(WH_KEYBOARD_LL) FAILED: {:?}",
+                    e
+                );
                 return;
             }
         };
@@ -188,9 +190,13 @@ fn fire_snap(vk_code: u16, hwnd: HWND) {
     // When flip_main is active, WIN+LEFT should snap to the visually left side
     // (which is actually the "right" region in unflipped coordinates), so swap the key.
     let effective_vk = if flip_main {
-        if vk_code == VK_LEFT.0 { VK_RIGHT.0 }
-        else if vk_code == VK_RIGHT.0 { VK_LEFT.0 }
-        else { vk_code }
+        if vk_code == VK_LEFT.0 {
+            VK_RIGHT.0
+        } else if vk_code == VK_RIGHT.0 {
+            VK_LEFT.0
+        } else {
+            vk_code
+        }
     } else {
         vk_code
     };
@@ -314,32 +320,18 @@ fn fire_snap(vk_code: u16, hwnd: HWND) {
                 ))
             }
         }
-        SnapState::Maximized => {
-            Some((work_x, work_y, work_w, work_h))
-        }
-        SnapState::Left => {
-            Some((work_x, work_y, half_w, work_h))
-        }
-        SnapState::Right => {
-            Some((work_x + half_w + inner_sp, work_y, other_w, work_h))
-        }
-        SnapState::TopLeft => {
-            Some((work_x, work_y, half_w, half_h))
-        }
-        SnapState::BottomLeft => {
-            Some((work_x, work_y + half_h + inner_sp, half_w, other_h))
-        }
-        SnapState::TopRight => {
-            Some((work_x + half_w + inner_sp, work_y, other_w, half_h))
-        }
-        SnapState::BottomRight => {
-            Some((
-                work_x + half_w + inner_sp,
-                work_y + half_h + inner_sp,
-                other_w,
-                other_h,
-            ))
-        }
+        SnapState::Maximized => Some((work_x, work_y, work_w, work_h)),
+        SnapState::Left => Some((work_x, work_y, half_w, work_h)),
+        SnapState::Right => Some((work_x + half_w + inner_sp, work_y, other_w, work_h)),
+        SnapState::TopLeft => Some((work_x, work_y, half_w, half_h)),
+        SnapState::BottomLeft => Some((work_x, work_y + half_h + inner_sp, half_w, other_h)),
+        SnapState::TopRight => Some((work_x + half_w + inner_sp, work_y, other_w, half_h)),
+        SnapState::BottomRight => Some((
+            work_x + half_w + inner_sp,
+            work_y + half_h + inner_sp,
+            other_w,
+            other_h,
+        )),
     };
 
     // Update snap state in map
@@ -367,26 +359,14 @@ fn fire_snap(vk_code: u16, hwnd: HWND) {
             if IsZoomed(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOP,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            let _ = SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 }
 
 // ─── Hook Callback ──────────────────────────────────────────────────────────
 
-unsafe extern "system" fn hook_callback(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn hook_callback(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code < HC_ACTION {
         return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     }
@@ -403,14 +383,19 @@ unsafe extern "system" fn hook_callback(
 
     let kb = &*(lparam.0 as *const KbdLlHookStruct);
 
-    // Cancel active inner-spacing drag-resize on Esc
-    if kb.vk_code as u16 == VK_ESCAPE.0 && crate::spacing_resize::cancel_active_drag() {
+    // Cancel active inner-spacing drag-resize or stack tab drag on Esc
+    if kb.vk_code as u16 == VK_ESCAPE.0
+        && (crate::spacing_resize::cancel_active_drag() || crate::stack_bar::cancel_tab_drag())
+    {
         return LRESULT(1);
     }
 
     // 目的のキーか確認
     let target_vk = kb.vk_code as u16;
-    let is_arrow = target_vk == VK_LEFT.0 || target_vk == VK_RIGHT.0 || target_vk == VK_UP.0 || target_vk == VK_DOWN.0;
+    let is_arrow = target_vk == VK_LEFT.0
+        || target_vk == VK_RIGHT.0
+        || target_vk == VK_UP.0
+        || target_vk == VK_DOWN.0;
     let is_f_key = target_vk == VK_F12.0 || target_vk == VK_F11.0;
     let is_fit_key = target_vk == 0x46; // VK_F ('F' key)
 
@@ -446,7 +431,10 @@ unsafe extern "system" fn hook_callback(
     if is_fit_key {
         let target_hwnd = GetForegroundWindow();
         let target_hwnd_raw = target_hwnd.0 as isize;
-        println!("[tile_wm] HOOK BLOCKED: Ctrl+Win+Alt+F (fit) hwnd=0x{:X}", target_hwnd_raw);
+        println!(
+            "[tile_wm] HOOK BLOCKED: Ctrl+Win+Alt+F (fit) hwnd=0x{:X}",
+            target_hwnd_raw
+        );
         std::thread::spawn(move || {
             let hwnd = HWND(target_hwnd_raw as *mut std::ffi::c_void);
             fire_fit(hwnd);
@@ -543,7 +531,9 @@ fn fire_fit(hwnd: HWND) {
 
     // 3. アクティブウィンドウの中心座標を取得
     let mut active_rect = RECT::default();
-    unsafe { let _ = GetWindowRect(hwnd, &mut active_rect); }
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut active_rect);
+    }
     let cx = (active_rect.left + active_rect.right) / 2;
     let cy = (active_rect.top + active_rect.bottom) / 2;
     let hwnd_raw = hwnd.0 as isize;
@@ -652,7 +642,7 @@ fn fire_move(direction: i32, target_hwnd: HWND) {
             return;
         }
     };
-    
+
     let current_desktop = match winvd::get_current_desktop() {
         Ok(d) => d,
         Err(e) => {
@@ -660,7 +650,7 @@ fn fire_move(direction: i32, target_hwnd: HWND) {
             return;
         }
     };
-    
+
     // Find index of current desktop
     let mut current_index = None;
     for (i, d) in desktops.iter().enumerate() {
@@ -669,7 +659,7 @@ fn fire_move(direction: i32, target_hwnd: HWND) {
             break;
         }
     }
-    
+
     let current_index = match current_index {
         Some(i) => i,
         None => {
@@ -677,36 +667,40 @@ fn fire_move(direction: i32, target_hwnd: HWND) {
             return;
         }
     };
-    
+
     let n = desktops.len() as i32;
     let target_index = (current_index as i32 + direction).rem_euclid(n) as usize;
     let target_desktop = &desktops[target_index];
-    
+
     // ── Step 1: ウィンドウを目的のデスクトップへ移動 ──
     if let Err(e) = winvd::move_window_to_desktop(*target_desktop, &target_hwnd) {
         eprintln!("[tile_wm] Failed to move window: {:?}", e);
     }
-    
+
     // ウィンドウ移動が完了するのを少し待つ
     std::thread::sleep(std::time::Duration::from_millis(50));
-    
+
     // ── Step 2: デスクトップを切り替え ──
     if let Err(e) = winvd::switch_desktop(*target_desktop) {
         eprintln!("[tile_wm] Failed to switch desktop: {:?}", e);
     }
-    
+
     // デスクトップ切替アニメーションを待つ
     std::thread::sleep(std::time::Duration::from_millis(300));
-    
+
     // ── Step 3: 移動したウィンドウにフォーカスを再設定 ──
     // Skip if the menu is currently shown to avoid stealing focus and
     // triggering the menu's focus-loss close logic.
-    let menu_shown = APP_HANDLE.get().and_then(|hm| {
-        hm.lock().ok().and_then(|handle| {
-            handle.try_state::<crate::AppState>()
-                .map(|s| *s.menu_shown.lock().unwrap())
+    let menu_shown = APP_HANDLE
+        .get()
+        .and_then(|hm| {
+            hm.lock().ok().and_then(|handle| {
+                handle
+                    .try_state::<crate::AppState>()
+                    .map(|s| *s.menu_shown.lock().unwrap())
+            })
         })
-    }).unwrap_or(false);
+        .unwrap_or(false);
 
     if !menu_shown {
         unsafe {
@@ -716,10 +710,7 @@ fn fire_move(direction: i32, target_hwnd: HWND) {
             let _ = SetForegroundWindow(target_hwnd);
             let _ = SetFocus(target_hwnd);
 
-            println!(
-                "[tile_wm] Re-focused window hwnd={:?}",
-                target_hwnd
-            );
+            println!("[tile_wm] Re-focused window hwnd={:?}", target_hwnd);
         }
     }
 
