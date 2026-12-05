@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -33,6 +34,7 @@ pub fn remove_window_border(window: &tauri::WebviewWindow) {
 
 pub fn register_app_bar(
     window: &tauri::WebviewWindow,
+    main_window_sized: &Mutex<bool>,
     height: i32,
     desktop_count: i32,
     x: i32,
@@ -40,11 +42,26 @@ pub fn register_app_bar(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let width = compute_width(desktop_count);
     let scale_factor = window.scale_factor().unwrap_or(1.0);
-    let physical_width = (width as f64 * scale_factor) as i32;
-    let physical_height = (height as f64 * scale_factor) as i32;
+    let physical_width = (width as f64 * scale_factor).round() as i32;
+    let physical_height = (height as f64 * scale_factor).round() as i32;
 
     unsafe {
         let hwnd = get_window_handle(window)?;
+        let sized = main_window_sized.lock().unwrap();
+        if *sized {
+            // Frontend `set_window_size` already positioned and sized the main window
+            // from the measured DOM width; only ensure TOPMOST & visibility.
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            return Ok(());
+        }
 
         let mut rect_window = RECT::default();
         let mut rect_client = RECT::default();
@@ -59,7 +76,7 @@ pub fn register_app_bar(
         let adjusted_width = physical_width + border_width;
         let adjusted_height = physical_height + border_height;
 
-        // Position window at (x, y) with computed width
+        // Position window at (x, y) with initial width (refined by fitWindowToContent)
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,

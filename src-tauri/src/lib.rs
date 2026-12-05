@@ -41,6 +41,10 @@ pub struct AppState {
     pub app_delete_dialog_open: AtomicBool,
     /// Per-desktop stacked window state for the main-window tab-bar.
     pub stack_states: Mutex<HashMap<i32, stack_bar::StackState>>,
+    /// True once `set_window_size` has applied the DOM-measured main window size.
+    /// Prevents `register_app_bar` from overwriting the measured width if WebView2
+    /// completes layout before `setup()` reaches `register_app_bar`.
+    pub main_window_sized: Mutex<bool>,
 }
 
 use windows::core::w;
@@ -129,12 +133,15 @@ pub fn run() {
             menu_dialog_open: AtomicBool::new(false),
             app_delete_dialog_open: AtomicBool::new(false),
             stack_states: Mutex::new(HashMap::new()),
+            main_window_sized: Mutex::new(false),
         })
         .setup(move |app| {
             let window = app.get_webview_window("main").unwrap();
             let desktop_count = desktop::get_desktop_count().unwrap_or(4);
+            let state = app.state::<AppState>();
             app_bar::register_app_bar(
                 &window,
+                &state.main_window_sized,
                 config.bar_height,
                 desktop_count,
                 config.window_x,

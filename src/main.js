@@ -73,13 +73,13 @@ async function init() {
 
   // Clicking elsewhere on the taskbar closes the layout picker
   document.addEventListener("click", () => {
-    invoke("hide_layout_picker").catch(() => {});
+    invoke("hide_layout_picker").catch(() => { });
   });
 
   // Menu — opens a separate popup window via Rust
   menuBtn.addEventListener("click", async (e) => {
     e.stopPropagation();
-    invoke("hide_layout_picker").catch(() => {});
+    invoke("hide_layout_picker").catch(() => { });
     try {
       await invoke("show_menu_window");
     } catch (err) {
@@ -371,7 +371,7 @@ async function renderAppsSection() {
         if (e.button !== 1) return;
         e.preventDefault();
         e.stopPropagation();
-        await invoke("hide_folder_popup").catch(() => {});
+        await invoke("hide_folder_popup").catch(() => { });
         try {
           const deleted = await invoke("confirm_delete_app_button", {
             index: appIndex,
@@ -477,7 +477,7 @@ function getTileLayouts() {
 
 function attachTilingButtonEvents(btn) {
   btn.addEventListener("click", async () => {
-    invoke("hide_layout_picker").catch(() => {});
+    invoke("hide_layout_picker").catch(() => { });
     const mode = btn.dataset.mode;
     if (mode === currentMode) {
       try {
@@ -1157,15 +1157,22 @@ function setupFloatWindowDrag() {
 /// is still being processed.
 const HYST_PX = 8;
 let _fitTimer = null;
+let _pendingForce = false;
 let _lastFitWidth = -1;
 let _lastFitHeight = -1;
 function fitWindowToContent(force = false) {
+  if (force) _pendingForce = true;
   if (_fitTimer !== null) clearTimeout(_fitTimer);
   _fitTimer = setTimeout(async () => {
     _fitTimer = null;
-    const contentWidth = taskbar.scrollWidth;
+    const isForced = _pendingForce;
+    _pendingForce = false;
+    const contentWidth = Math.ceil(
+      Math.max(taskbar.scrollWidth, taskbar.getBoundingClientRect().width)
+    );
     const height = config?.bar_height ?? 40;
-    if (!force && _lastFitWidth >= 0 &&
+    const outOfSync = Math.abs(contentWidth - window.innerWidth) >= HYST_PX;
+    if (!isForced && !outOfSync && _lastFitWidth >= 0 &&
       Math.abs(contentWidth - _lastFitWidth) < HYST_PX &&
       height === _lastFitHeight) {
       return; // no visible change; skip SetWindowPos

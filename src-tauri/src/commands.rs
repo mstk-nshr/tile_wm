@@ -178,14 +178,11 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
         let _ = sb.emit("config-updated", ());
     }
 
-    // Resize main window when bar_height changes
+    // Resize main window height when bar_height changes (preserve current width)
     if new_config.bar_height != old_bar_height {
         if let Some(window) = app.get_webview_window("main") {
-            let desktop_count = crate::desktop::get_desktop_count().unwrap_or(4);
-            let width = crate::app_bar::compute_width(desktop_count);
             let scale_factor = window.scale_factor().unwrap_or(1.0);
-            let physical_width = (width as f64 * scale_factor) as i32;
-            let physical_height = (new_config.bar_height as f64 * scale_factor) as i32;
+            let physical_height = (new_config.bar_height as f64 * scale_factor).round() as i32;
             unsafe {
                 use windows::Win32::Foundation::{HWND, RECT};
                 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -199,12 +196,10 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
                 let _ = GetWindowRect(hwnd, &mut rect_window);
                 let _ = GetClientRect(hwnd, &mut rect_client);
 
-                let border_width =
-                    (rect_window.right - rect_window.left) - (rect_client.right - rect_client.left);
                 let border_height =
                     (rect_window.bottom - rect_window.top) - (rect_client.bottom - rect_client.top);
 
-                let adjusted_width = physical_width + border_width;
+                let adjusted_width = rect_window.right - rect_window.left;
                 let adjusted_height = physical_height + border_height;
 
                 let config = state.config.lock().unwrap();
@@ -1652,8 +1647,8 @@ pub fn set_window_size(
         .ok_or_else(|| "main window not found".to_string())?;
 
     let scale_factor = window.scale_factor().unwrap_or(1.0);
-    let physical_width = (width as f64 * scale_factor) as i32;
-    let physical_height = (height as f64 * scale_factor) as i32;
+    let physical_width = (width as f64 * scale_factor).round() as i32;
+    let physical_height = (height as f64 * scale_factor).round() as i32;
 
     unsafe {
         use windows::Win32::Foundation::{HWND, RECT};
@@ -1681,6 +1676,8 @@ pub fn set_window_size(
         let y = config.window_y;
         drop(config);
 
+        let mut sized = state.main_window_sized.lock().unwrap();
+        *sized = true;
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
