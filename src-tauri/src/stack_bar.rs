@@ -76,6 +76,7 @@ struct DragGhostVisual {
     bg_rgb: [u8; 3],
     fg_rgb: [u8; 3],
     accent_rgb: [u8; 3],
+    accent_on_top: bool,
     font_size: i32,
     scale: f64,
     needs_repaint: bool,
@@ -98,6 +99,7 @@ static DRAG_GHOST_VISUAL: Mutex<DragGhostVisual> = Mutex::new(DragGhostVisual {
     bg_rgb: [53, 155, 234],
     fg_rgb: [255, 255, 255],
     accent_rgb: [128, 212, 178],
+    accent_on_top: false,
     font_size: 12,
     scale: 1.0,
     needs_repaint: true,
@@ -536,9 +538,31 @@ fn resolve_tab_ghost_colors(config: &crate::config::Config) -> ([u8; 3], [u8; 3]
     let active_bg = config.stack_tab_active_bg_rgb;
     let accent = config.stack_tab_active_accent_rgb;
     if active_fg == active_bg {
-        (config.stack_tab_bg_rgb, active_fg, accent)
+        let [r, g, b, _] = config.stack_tab_bg_rgba;
+        ([r, g, b], active_fg, accent)
     } else {
         (active_bg, active_fg, accent)
+    }
+}
+
+fn resolve_tab_accent_on_top(config: &crate::config::Config) -> bool {
+    config.normalized_stack_tab_active_accent_position() == "top"
+}
+
+/// Pure helper: compute `(accent_rect, (content_top, content_bottom))` for the floating tab ghost.
+fn compute_drag_ghost_rects(
+    rc: (i32, i32, i32, i32),
+    line_h: i32,
+    accent_on_top: bool,
+) -> ((i32, i32, i32, i32), (i32, i32)) {
+    let (left, top, right, bottom) = rc;
+    let clamped_h = line_h.max(0).min((bottom - top).max(0));
+    if accent_on_top {
+        let accent_bottom = top + clamped_h;
+        ((left, top, right, accent_bottom), (accent_bottom, bottom))
+    } else {
+        let accent_top = bottom - clamped_h;
+        ((left, accent_top, right, bottom), (top, accent_top))
     }
 }
 
@@ -924,6 +948,7 @@ pub fn start_stack_tab_drag(
 
     let hicon = desktop::get_hwnd_hicon_owned(hwnd).unwrap_or(0);
     let (bg_rgb, fg_rgb, accent_rgb) = resolve_tab_ghost_colors(&config);
+    let accent_on_top = resolve_tab_accent_on_top(&config);
 
     if let Ok(mut vis) = DRAG_GHOST_VISUAL.lock() {
         let prev_icon = std::mem::replace(&mut vis.hicon, hicon);
@@ -938,6 +963,7 @@ pub fn start_stack_tab_drag(
         vis.bg_rgb = bg_rgb;
         vis.fg_rgb = fg_rgb;
         vis.accent_rgb = accent_rgb;
+        vis.accent_on_top = accent_on_top;
         vis.font_size = config.stack_tab_font_size.max(8);
         vis.scale = effective_scale;
         vis.needs_repaint = true;
@@ -1309,15 +1335,20 @@ unsafe extern "system" fn drag_ghost_wnd_proc(
                     let _ = FrameRect(hdc, &rc, border_brush);
                     let _ = DeleteObject(border_brush);
 
-                    let top_h = (4.0 * scale).round().max(3.0) as i32;
-                    let top_rc = RECT {
-                        left: rc.left,
-                        top: rc.top,
-                        right: rc.right,
-                        bottom: (rc.top + top_h).min(rc.bottom),
+                    let line_h = (4.0 * scale).round().max(3.0) as i32;
+                    let (accent_tuple, (content_top, content_bottom)) = compute_drag_ghost_rects(
+                        (rc.left, rc.top, rc.right, rc.bottom),
+                        line_h,
+                        vis.accent_on_top,
+                    );
+                    let accent_rc = RECT {
+                        left: accent_tuple.0,
+                        top: accent_tuple.1,
+                        right: accent_tuple.2,
+                        bottom: accent_tuple.3,
                     };
                     let accent_brush = CreateSolidBrush(rgb_to_colorref(vis.accent_rgb));
-                    let _ = FillRect(hdc, &top_rc, accent_brush);
+                    let _ = FillRect(hdc, &accent_rc, accent_brush);
                     let _ = DeleteObject(accent_brush);
 
                     let pad_x = (8.0 * scale).round().max(4.0) as i32;
@@ -1329,7 +1360,7 @@ unsafe extern "system" fn drag_ghost_wnd_proc(
                     let mut text_left = content_left;
                     if vis.hicon != 0 && content_right - content_left >= icon_sz {
                         let icon_y =
-                            rc.top + top_h + ((rc.bottom - rc.top - top_h - icon_sz) / 2).max(0);
+                            content_top + ((content_bottom - content_top - icon_sz) / 2).max(0);
                         let _ = DrawIconEx(
                             hdc,
                             content_left,
@@ -1368,9 +1399,9 @@ unsafe extern "system" fn drag_ghost_wnd_proc(
                         let old_font = SelectObject(hdc, hfont);
                         let mut text_rc = RECT {
                             left: text_left,
-                            top: rc.top + top_h,
+                            top: content_top,
                             right: content_right,
-                            bottom: rc.bottom,
+                            bottom: content_bottom,
                         };
                         let mut wide: Vec<u16> = vis.title.encode_utf16().collect();
                         let _ = DrawTextW(
@@ -1513,15 +1544,33 @@ mod tests {
         assert_eq!(cfg.stack_tab_active_accent_rgb, [128, 212, 178]);
         assert_eq!(
             resolve_tab_ghost_colors(&cfg),
-            ([53, 155, 234], [255, 255, 255], [128, 212, 178])
+            ([32, 32, 32], [255, 255, 255], [128, 212, 178])
         );
 
-        // When active fg == active bg, fallback bg is stack_tab_bg_rgb while preserving accent
+        // When active fg == active bg, fallback bg is stack_tab_bg_rgba RGB while preserving accent
+        cfg.stack_tab_bg_rgba = [44, 55, 66, 0];
         cfg.stack_tab_active_bg_rgb = cfg.stack_tab_active_fg_rgb;
         cfg.stack_tab_active_accent_rgb = [10, 20, 30];
         assert_eq!(
             resolve_tab_ghost_colors(&cfg),
-            ([32, 32, 32], [255, 255, 255], [10, 20, 30])
+            ([44, 55, 66], [255, 255, 255], [10, 20, 30])
+        );
+    }
+
+    #[test]
+    fn resolve_tab_accent_position_and_ghost_rects_default_to_bottom() {
+        let mut cfg = crate::config::Config::default();
+        assert!(!resolve_tab_accent_on_top(&cfg));
+        assert_eq!(
+            compute_drag_ghost_rects((0, 0, 180, 28), 4, false),
+            ((0, 24, 180, 28), (0, 24))
+        );
+
+        cfg.stack_tab_active_accent_position = "top".to_string();
+        assert!(resolve_tab_accent_on_top(&cfg));
+        assert_eq!(
+            compute_drag_ghost_rects((0, 0, 180, 28), 4, true),
+            ((0, 0, 180, 4), (4, 28))
         );
     }
 }

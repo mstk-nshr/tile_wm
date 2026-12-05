@@ -63,10 +63,12 @@ pub struct Config {
     pub stack_bar_height: i32,
     pub stack_bar_bg_rgba: [u8; 4],
     pub stack_tab_fg_rgb: [u8; 3],
-    pub stack_tab_bg_rgb: [u8; 3],
+    #[serde(deserialize_with = "deserialize_rgba")]
+    pub stack_tab_bg_rgba: [u8; 4],
     pub stack_tab_active_fg_rgb: [u8; 3],
     pub stack_tab_active_bg_rgb: [u8; 3],
     pub stack_tab_active_accent_rgb: [u8; 3],
+    pub stack_tab_active_accent_position: String,
     pub stack_tab_max_width: i32,
     pub stack_tab_font_size: i32,
     pub tile_layouts: Vec<String>,
@@ -92,6 +94,20 @@ impl Config {
             .collect()
     }
 
+    /// Returns the normalized accent line position for active stack tabs (`"bottom"` or `"top"`).
+    /// Defaults to `"bottom"` for empty or unrecognized values.
+    pub fn normalized_stack_tab_active_accent_position(&self) -> &'static str {
+        if self
+            .stack_tab_active_accent_position
+            .trim()
+            .eq_ignore_ascii_case("top")
+        {
+            "top"
+        } else {
+            "bottom"
+        }
+    }
+
     /// Returns exclude_titles with "PopupHost" always included.
     /// Even if the user's config.toml does not contain "PopupHost", it will be
     /// treated as excluded at runtime.
@@ -112,28 +128,29 @@ impl Default for Config {
             split_ratio_y: 50,
             exclude_titles: vec![],
             exclude_processes: vec!["tile_wm.exe".to_string()],
-            window_x: 100,
-            window_y: 100,
+            window_x: 12,
+            window_y: 7,
             window_bg_rgba: [32, 32, 32, 255],
             button_fg_rgb: [136, 136, 136],
             button_bg_rgb: [32, 32, 32],
             button_highlight_fg_rgb: [255, 255, 255],
-            button_highlight_bg_rgb: [255, 255, 255],
+            button_highlight_bg_rgb: [53, 155, 234],
             flip_main: false,
             min_window_height: 220,
-            top_spacing: 40,
+            top_spacing: 55,
             bottom_spacing: 10,
             left_spacing: 10,
             right_spacing: 10,
             inner_spacing: 10,
             stack_enabled: true,
             stack_bar_height: 28,
-            stack_bar_bg_rgba: [32, 32, 32, 245],
-            stack_tab_fg_rgb: [180, 180, 180],
-            stack_tab_bg_rgb: [32, 32, 32],
+            stack_bar_bg_rgba: [11, 11, 11, 11],
+            stack_tab_fg_rgb: [160, 160, 160],
+            stack_tab_bg_rgba: [32, 32, 32, 128],
             stack_tab_active_fg_rgb: [255, 255, 255],
-            stack_tab_active_bg_rgb: [53, 155, 234],
+            stack_tab_active_bg_rgb: [32, 32, 32],
             stack_tab_active_accent_rgb: [128, 212, 178],
+            stack_tab_active_accent_position: "bottom".to_string(),
             stack_tab_max_width: 240,
             stack_tab_font_size: 12,
             tile_layouts: crate::tiling::DEFAULT_TILE_LAYOUTS
@@ -160,11 +177,46 @@ pub fn config_path() -> PathBuf {
     dir.join("config.toml")
 }
 
+fn deserialize_rgba<'de, D>(deserializer: D) -> Result<[u8; 4], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Vec::<u8>::deserialize(deserializer)?;
+    match v.len() {
+        4 => Ok([v[0], v[1], v[2], v[3]]),
+        3 => Ok([v[0], v[1], v[2], 255]),
+        len => Err(serde::de::Error::invalid_length(
+            len,
+            &"an array of 3 or 4 u8 color components",
+        )),
+    }
+}
+
+pub fn parse_config(content: &str) -> Result<Config, toml::de::Error> {
+    let mut cfg: Config = toml::from_str(content)?;
+
+    #[derive(Deserialize)]
+    struct LegacyStackTabBg {
+        stack_tab_bg_rgb: Option<[u8; 3]>,
+        stack_tab_bg_rgba: Option<toml::Value>,
+    }
+
+    if let Ok(legacy) = toml::from_str::<LegacyStackTabBg>(content) {
+        if legacy.stack_tab_bg_rgba.is_none() {
+            if let Some([r, g, b]) = legacy.stack_tab_bg_rgb {
+                cfg.stack_tab_bg_rgba = [r, g, b, 255];
+            }
+        }
+    }
+
+    Ok(cfg)
+}
+
 pub fn load_config() -> Config {
     let path = config_path();
     if path.exists() {
         let content = fs::read_to_string(&path).unwrap_or_default();
-        toml::from_str(&content).unwrap_or_default()
+        parse_config(&content).unwrap_or_default()
     } else {
         let cfg = Config::default();
         save_config(&cfg);
@@ -219,7 +271,8 @@ pub fn render_config_preserving_comments(existing: &str, config: &Config) -> Str
     set_i64(root, "stack_bar_height", config.stack_bar_height as i64);
     set_u8_array(root, "stack_bar_bg_rgba", &config.stack_bar_bg_rgba);
     set_u8_array(root, "stack_tab_fg_rgb", &config.stack_tab_fg_rgb);
-    set_u8_array(root, "stack_tab_bg_rgb", &config.stack_tab_bg_rgb);
+    set_u8_array(root, "stack_tab_bg_rgba", &config.stack_tab_bg_rgba);
+    root.remove("stack_tab_bg_rgb");
     set_u8_array(
         root,
         "stack_tab_active_fg_rgb",
@@ -234,6 +287,11 @@ pub fn render_config_preserving_comments(existing: &str, config: &Config) -> Str
         root,
         "stack_tab_active_accent_rgb",
         &config.stack_tab_active_accent_rgb,
+    );
+    set_str(
+        root,
+        "stack_tab_active_accent_position",
+        config.normalized_stack_tab_active_accent_position(),
     );
     set_i64(
         root,
@@ -274,6 +332,17 @@ fn set_i64(table: &mut Table, key: &str, val: i64) {
 fn set_bool(table: &mut Table, key: &str, val: bool) {
     if let Some(Item::Value(existing)) = table.get_mut(key) {
         if existing.as_bool() == Some(val) {
+            return;
+        }
+        replace_value_preserving_decor(existing, Value::from(val));
+    } else {
+        table.insert(key, toml_edit::value(val));
+    }
+}
+
+fn set_str(table: &mut Table, key: &str, val: &str) {
+    if let Some(Item::Value(existing)) = table.get_mut(key) {
+        if existing.as_str() == Some(val) {
             return;
         }
         replace_value_preserving_decor(existing, Value::from(val));
@@ -541,6 +610,7 @@ args = []
         assert!(reparsed.flip_main);
         assert_eq!(reparsed.stack_bar_height, 28);
         assert_eq!(reparsed.stack_tab_active_accent_rgb, [128, 212, 178]);
+        assert_eq!(reparsed.stack_tab_active_accent_position, "bottom");
         assert_eq!(reparsed.apps.len(), 1);
         assert_eq!(reparsed.apps[0].path, r"C:\Windows\explorer.exe");
     }
@@ -717,5 +787,62 @@ args = []
         let removed_reparsed: Config = toml::from_str(&removed_out).expect("reparse after delete");
         assert!(removed_reparsed.window_groups.is_empty());
         assert_eq!(removed_reparsed.apps.len(), 1);
+    }
+
+    #[test]
+    fn stack_tab_active_accent_position_defaults_to_bottom_and_normalizes() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.stack_tab_active_accent_position, "bottom");
+        assert_eq!(
+            default_cfg.normalized_stack_tab_active_accent_position(),
+            "bottom"
+        );
+
+        let top_cfg: Config =
+            toml::from_str("stack_tab_active_accent_position = \"TOP\"\n").expect("parse top");
+        assert_eq!(top_cfg.normalized_stack_tab_active_accent_position(), "top");
+
+        let top_out = render_config_preserving_comments("# Accent comment\n", &top_cfg);
+        assert!(top_out.contains("stack_tab_active_accent_position = \"top\""));
+        let reparsed_top: Config = toml::from_str(&top_out).expect("reparse top");
+        assert_eq!(reparsed_top.stack_tab_active_accent_position, "top");
+
+        let invalid_cfg: Config =
+            toml::from_str("stack_tab_active_accent_position = \"left\"\n").expect("parse invalid");
+        assert_eq!(
+            invalid_cfg.normalized_stack_tab_active_accent_position(),
+            "bottom"
+        );
+    }
+
+    #[test]
+    fn stack_tab_bg_rgba_supports_transparency_and_legacy_rgb_fallback() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.stack_tab_bg_rgba, [32, 32, 32, 128]);
+
+        let rgba_toml = "stack_tab_bg_rgba = [10, 20, 30, 0]\n";
+        let rgba_cfg = parse_config(rgba_toml).expect("parse rgba");
+        assert_eq!(rgba_cfg.stack_tab_bg_rgba, [10, 20, 30, 0]);
+
+        let rendered = render_config_preserving_comments(rgba_toml, &rgba_cfg);
+        assert!(rendered.contains("stack_tab_bg_rgba = [10, 20, 30, 0]"));
+
+        // 3-element stack_tab_bg_rgba defaults alpha to 255
+        let rgb3_cfg = parse_config("stack_tab_bg_rgba = [10, 20, 30]\n").expect("parse 3-elem");
+        assert_eq!(rgb3_cfg.stack_tab_bg_rgba, [10, 20, 30, 255]);
+
+        // Legacy stack_tab_bg_rgb falls back cleanly when stack_tab_bg_rgba is absent
+        let legacy_toml = "stack_tab_bg_rgb = [40, 50, 60]\n";
+        let legacy_cfg = parse_config(legacy_toml).expect("parse legacy");
+        assert_eq!(legacy_cfg.stack_tab_bg_rgba, [40, 50, 60, 255]);
+
+        let migrated = render_config_preserving_comments(legacy_toml, &legacy_cfg);
+        assert!(migrated.contains("stack_tab_bg_rgba = [40, 50, 60, 255]"));
+        assert!(!migrated.contains("stack_tab_bg_rgb ="));
+
+        // When both keys exist, stack_tab_bg_rgba wins
+        let both_toml = "stack_tab_bg_rgb = [1, 2, 3]\nstack_tab_bg_rgba = [11, 22, 33, 64]\n";
+        let both_cfg = parse_config(both_toml).expect("parse both");
+        assert_eq!(both_cfg.stack_tab_bg_rgba, [11, 22, 33, 64]);
     }
 }

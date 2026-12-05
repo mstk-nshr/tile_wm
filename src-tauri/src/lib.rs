@@ -37,6 +37,8 @@ pub struct AppState {
     pub menu_generation: Mutex<u64>,
     /// True while a modal dialog spawned from the menu is open (pauses focus-loss auto-hide).
     pub menu_dialog_open: AtomicBool,
+    /// True while an app-button deletion confirmation dialog is open (prevents re-entrancy).
+    pub app_delete_dialog_open: AtomicBool,
     /// Per-desktop stacked window state for the main-window tab-bar.
     pub stack_states: Mutex<HashMap<i32, stack_bar::StackState>>,
 }
@@ -125,6 +127,7 @@ pub fn run() {
             menu_shown: Mutex::new(false),
             menu_generation: Mutex::new(0),
             menu_dialog_open: AtomicBool::new(false),
+            app_delete_dialog_open: AtomicBool::new(false),
             stack_states: Mutex::new(HashMap::new()),
         })
         .setup(move |app| {
@@ -225,6 +228,8 @@ pub fn run() {
             commands::get_desktop_thumbnail,
             commands::launch_app,
             commands::get_app_icon,
+            commands::register_current_desktop_apps,
+            commands::confirm_delete_app_button,
             stack_bar::get_stack_state,
             stack_bar::select_stack_window,
             stack_bar::close_stack_window,

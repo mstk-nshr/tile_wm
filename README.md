@@ -193,17 +193,17 @@ It can also be opened directly via the menu's **📝 Edit config.toml**.
 | `split_ratio_y` | integer | `50` | Vertical split ratio (%) |
 | `exclude_titles` | string array | `[]` | List of window title substrings to exclude from tiling |
 | `exclude_processes` | string array | `["tile_wm.exe"]` | List of process names to exclude from tiling |
-| `window_x` | integer | `100` | Taskbar window X coordinate (float position) |
-| `window_y` | integer | `100` | Taskbar window Y coordinate (float position) |
+| `window_x` | integer | `12` | Taskbar window X coordinate (float position) |
+| `window_y` | integer | `7` | Taskbar window Y coordinate (float position) |
 | `window_bg_rgba` | integer array | `[32, 32, 32, 255]` | Taskbar background color (RGBA) |
 | `button_fg_rgb` | integer array | `[136, 136, 136]` | Button text color (RGB) |
 | `button_bg_rgb` | integer array | `[32, 32, 32]` | Button background color (RGB) |
 | `button_highlight_fg_rgb` | integer array | `[255, 255, 255]` | Button hover text color (RGB) |
-| `button_highlight_bg_rgb` | integer array | `[255, 255, 255]` | Button hover background color (RGB) |
+| `button_highlight_bg_rgb` | integer array | `[53, 155, 234]` | Button hover background color (RGB) |
 | `flip_main` | boolean | `false` | Flip left/right orientation for `Win + Arrow` snapping |
 | `tile_layouts` | string array | `["lr_left", "lr_split_r_main_l", "grid4_tl"]` | Layout IDs assigned to the taskbar tiling buttons; the array length determines how many tiling buttons are shown (see layout table above; `[]` shows Float only) |
 | `min_window_height` | integer | `220` | Minimum window height for tiling (pixels) |
-| `top_spacing` | integer | `40` | Top screen margin (taskbar height) |
+| `top_spacing` | integer | `55` | Top screen margin (taskbar height) |
 | `bottom_spacing` | integer | `10` | Bottom screen margin |
 | `left_spacing` | integer | `10` | Left screen margin |
 | `right_spacing` | integer | `10` | Right screen margin |

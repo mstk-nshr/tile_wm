@@ -29,7 +29,8 @@ async function refresh() {
   grid.innerHTML = "";
   await invoke("resize_folder_popup", { width, height });
 
-  for (const child of folder.children) {
+  for (let childIndex = 0; childIndex < folder.children.length; childIndex++) {
+    const child = folder.children[childIndex];
     const fileName = child.path.split(/[/\\]/).pop() || child.path;
     const title = fileName.replace(/\.exe$/i, "");
     const el = document.createElement("div");
@@ -51,20 +52,19 @@ async function refresh() {
     el.addEventListener("auxclick", async (e) => {
       if (e.button !== 1) return;
       e.preventDefault();
-      const cfg = await invoke("get_config");
-      const f = cfg.apps[index];
-      if (!f || !f.children) return;
-      const i = f.children.findIndex((c) => c.path === child.path && JSON.stringify(c.args || []) === JSON.stringify(child.args || []));
-      if (i < 0) return;
-      f.children.splice(i, 1);
-      if (f.children.length === 0) {
-        cfg.apps.splice(index, 1);
-      } else if (f.children.length === 1) {
-        cfg.apps[index] = f.children[0]; // a single app no longer needs a folder
+      e.stopPropagation();
+      await invoke("hide_folder_popup").catch(() => { });
+      try {
+        await invoke("confirm_delete_app_button", {
+          index,
+          childIndex,
+          path: child.path,
+          args: child.args || [],
+          workDir: child.work_dir || null,
+        });
+      } catch (err) {
+        console.error("confirm_delete_app_button failed:", err);
       }
-      await invoke("update_config", { newConfig: cfg });
-      await invoke("notify_apps_changed");
-      await refresh();
     });
     grid.appendChild(el);
     try {

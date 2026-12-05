@@ -20,9 +20,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
-use windows::Win32::UI::Shell::{
-    CommandLineToArgvW, IShellWindows, IWebBrowserApp, ShellWindows,
-};
+use windows::Win32::UI::Shell::{CommandLineToArgvW, IShellWindows, IWebBrowserApp, ShellWindows};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MessageBoxW,
@@ -39,7 +37,7 @@ use crate::AppState;
 pub const MIN_WINDOW_GROUP_HEIGHT: i32 = 300;
 
 /// Shell / desktop background window classes that must never be captured.
-const EXCLUDED_WINDOW_CLASSES: &[&str] = &[
+pub(crate) const EXCLUDED_WINDOW_CLASSES: &[&str] = &[
     "Progman",
     "WorkerW",
     "Shell_TrayWnd",
@@ -123,10 +121,8 @@ unsafe fn read_remote_bytes(handle: HANDLE, addr: usize, dst: &mut [u8]) -> bool
 
 unsafe fn read_remote_value<T: Copy + Default>(handle: HANDLE, addr: usize) -> Option<T> {
     let mut val = T::default();
-    let dst = std::slice::from_raw_parts_mut(
-        &mut val as *mut T as *mut u8,
-        std::mem::size_of::<T>(),
-    );
+    let dst =
+        std::slice::from_raw_parts_mut(&mut val as *mut T as *mut u8, std::mem::size_of::<T>());
     if read_remote_bytes(handle, addr, dst) {
         Some(val)
     } else {
@@ -158,14 +154,15 @@ pub struct ProcessParams {
 }
 
 /// Normalize a Windows directory path returned from PEB (which typically ends with `\`).
-fn normalize_work_dir(raw: &str) -> Option<String> {
+pub(crate) fn normalize_work_dir(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     // Keep drive roots like "C:\" intact; strip trailing backslash on subdirectories.
     let bytes = trimmed.as_bytes();
-    let is_drive_root = bytes.len() == 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_drive_root =
+        bytes.len() == 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
     if is_drive_root {
         Some(trimmed.to_string())
     } else {
@@ -332,7 +329,7 @@ fn percent_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 /// Look up the folder path of a File Explorer (`CabinetWClass`) window via COM `IShellWindows`.
-fn get_explorer_folder_path(target_hwnd: HWND) -> Option<String> {
+pub(crate) fn get_explorer_folder_path(target_hwnd: HWND) -> Option<String> {
     unsafe {
         let co_res = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let should_uninit = co_res.is_ok();
@@ -526,23 +523,26 @@ pub fn is_capturable_window_spec(
 }
 
 #[derive(Debug, Clone)]
-struct RawVisibleWindow {
-    hwnd: isize,
-    pid: u32,
-    title: String,
-    class_name: String,
-    process_path: String,
-    process_name: String,
-    rect: (i32, i32, i32, i32),
-    is_minimized: bool,
-    is_cloaked: bool,
+pub(crate) struct RawVisibleWindow {
+    pub(crate) hwnd: isize,
+    pub(crate) pid: u32,
+    pub(crate) title: String,
+    pub(crate) class_name: String,
+    pub(crate) process_path: String,
+    pub(crate) process_name: String,
+    pub(crate) rect: (i32, i32, i32, i32),
+    pub(crate) is_minimized: bool,
+    pub(crate) is_cloaked: bool,
 }
 
-fn enumerate_current_desktop_windows() -> Vec<RawVisibleWindow> {
-    let mut windows: Vec<RawVisibleWindow> = Vec::new();
+pub(crate) fn enumerate_visible_windows(include_cloaked: bool) -> Vec<RawVisibleWindow> {
+    struct EnumCtx {
+        windows: Vec<RawVisibleWindow>,
+        include_cloaked: bool,
+    }
 
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let out = &mut *(lparam.0 as *mut Vec<RawVisibleWindow>);
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
 
         if !IsWindowVisible(hwnd).as_bool() {
             return TRUE;
@@ -552,7 +552,7 @@ fn enumerate_current_desktop_windows() -> Vec<RawVisibleWindow> {
             return TRUE;
         }
         let cloaked = is_window_cloaked(hwnd);
-        if cloaked {
+        if cloaked && !ctx.include_cloaked {
             return TRUE;
         }
 
@@ -590,7 +590,7 @@ fn enumerate_current_desktop_windows() -> Vec<RawVisibleWindow> {
             }
         }
 
-        out.push(RawVisibleWindow {
+        ctx.windows.push(RawVisibleWindow {
             hwnd: hwnd.0 as isize,
             pid: real_pid,
             title,
@@ -605,14 +605,20 @@ fn enumerate_current_desktop_windows() -> Vec<RawVisibleWindow> {
         TRUE
     }
 
+    let mut ctx = EnumCtx {
+        windows: Vec::new(),
+        include_cloaked,
+    };
+
     unsafe {
-        let _ = EnumWindows(
-            Some(callback),
-            LPARAM(&mut windows as *mut Vec<RawVisibleWindow> as isize),
-        );
+        let _ = EnumWindows(Some(callback), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
 
-    windows
+    ctx.windows
+}
+
+fn enumerate_current_desktop_windows() -> Vec<RawVisibleWindow> {
+    enumerate_visible_windows(false)
 }
 
 /// Capture all eligible windows currently displayed on the active virtual desktop.
@@ -642,9 +648,7 @@ pub fn capture_current_desktop_windows(cfg: &config::Config) -> Vec<WindowGroupW
         let (args, work_dir) = if w.process_name.eq_ignore_ascii_case("explorer.exe")
             && w.class_name.eq_ignore_ascii_case("CabinetWClass")
         {
-            if let Some(folder) =
-                get_explorer_folder_path(HWND(w.hwnd as *mut std::ffi::c_void))
-            {
+            if let Some(folder) = get_explorer_folder_path(HWND(w.hwnd as *mut std::ffi::c_void)) {
                 (vec![folder.clone()], normalize_work_dir(&folder))
             } else {
                 (Vec::new(), None)
@@ -991,11 +995,9 @@ pub fn register_window_group(
 
     // Check duplicate shortcut against other groups
     if !normalized_shortcut.is_empty() {
-        if let Some(conflict) = cfg_snapshot
-            .window_groups
-            .iter()
-            .find(|g| g.name != trimmed_name && g.shortcut.eq_ignore_ascii_case(&normalized_shortcut))
-        {
+        if let Some(conflict) = cfg_snapshot.window_groups.iter().find(|g| {
+            g.name != trimmed_name && g.shortcut.eq_ignore_ascii_case(&normalized_shortcut)
+        }) {
             return Err(format!(
                 "ショートカット '{}' は既に '{}' で使用されています",
                 normalized_shortcut, conflict.name
@@ -1056,7 +1058,10 @@ pub fn launch_window_group(
     let desktop = *state.current_desktop.lock().unwrap();
     {
         let mut modes = state.tiling_modes.lock().unwrap();
-        let prev = modes.get(&desktop).copied().unwrap_or(tiling::TilingMode::Free);
+        let prev = modes
+            .get(&desktop)
+            .copied()
+            .unwrap_or(tiling::TilingMode::Free);
         if prev != tiling::TilingMode::Free {
             modes.insert(desktop, tiling::TilingMode::Free);
             drop(modes);
@@ -1244,10 +1249,7 @@ mod tests {
         let args = parse_command_line_args(
             r#""C:\Program Files\App\app.exe" --workspace "H:\my dir\file.txt" -v"#,
         );
-        assert_eq!(
-            args,
-            vec!["--workspace", r"H:\my dir\file.txt", "-v"]
-        );
+        assert_eq!(args, vec!["--workspace", r"H:\my dir\file.txt", "-v"]);
         assert!(parse_command_line_args(r#""C:\Windows\notepad.exe""#).is_empty());
         assert!(parse_command_line_args("").is_empty());
     }
@@ -1271,8 +1273,16 @@ mod tests {
         let self_params = read_process_params(std::process::id());
         let expected_cwd = std::env::current_dir().expect("current_dir");
         assert_eq!(
-            self_params.work_dir.as_deref().map(|s| s.to_ascii_lowercase()),
-            Some(expected_cwd.to_string_lossy().trim_end_matches('\\').to_ascii_lowercase())
+            self_params
+                .work_dir
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase()),
+            Some(
+                expected_cwd
+                    .to_string_lossy()
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase()
+            )
         );
         assert!(self_params.command_line.is_some());
 
@@ -1295,7 +1305,10 @@ mod tests {
         let _ = child.wait();
 
         assert_eq!(
-            child_params.work_dir.as_deref().map(|s| s.to_ascii_lowercase()),
+            child_params
+                .work_dir
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase()),
             Some(expected_temp.to_ascii_lowercase())
         );
         let parsed_args = child_params

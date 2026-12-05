@@ -43,15 +43,20 @@ body {
   gap: 6px;
   padding: 0 8px;
   border: none;
-  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
   border-radius: 5px 5px 0 0;
   cursor: pointer;
   color: rgb(var(--button-fg-rgb, 150, 150, 150));
-  background: rgb(var(--button-bg-rgb, 32, 32, 32));
+  background: var(--tab-bg, rgba(32, 32, 32, 1));
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   overflow: hidden;
   text-align: left;
   outline: none;
+}
+
+#tab-bar[data-accent-position="top"] .stack-tab {
+  border-bottom: none;
+  border-top: 4px solid transparent;
 }
 
 .stack-tab:hover {
@@ -62,12 +67,22 @@ body {
 .stack-tab.active {
   background: var(--tab-active-bg, rgba(255, 255, 255, 0.18));
   color: var(--tab-active-fg, rgb(255, 255, 255));
-  border-top-color: var(--tab-accent, rgb(128, 212, 178));
+  border-bottom-color: var(--tab-accent, rgb(128, 212, 178));
   font-weight: 600;
+}
+
+#tab-bar[data-accent-position="top"] .stack-tab.active {
+  border-bottom-color: transparent;
+  border-top-color: var(--tab-accent, rgb(128, 212, 178));
 }
 
 .stack-tab.dragging {
   opacity: 0.55;
+  border-bottom-color: var(--tab-accent, rgb(128, 212, 178));
+}
+
+#tab-bar[data-accent-position="top"] .stack-tab.dragging {
+  border-bottom-color: transparent;
   border-top-color: var(--tab-accent, rgb(128, 212, 178));
 }
 

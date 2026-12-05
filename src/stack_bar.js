@@ -28,14 +28,23 @@ async function applyTheme() {
     if (fgRgb) {
       tabBar.style.setProperty("--button-fg-rgb", fgRgb.join(", "));
     }
-    const bgRgb = config.stack_tab_bg_rgb || config.button_bg_rgb;
-    if (bgRgb) {
-      tabBar.style.setProperty("--button-bg-rgb", bgRgb.join(", "));
+    const bgRgba =
+      config.stack_tab_bg_rgba ||
+      (config.button_bg_rgb ? [...config.button_bg_rgb, 255] : null);
+    if (bgRgba) {
+      const [r, g, b, a = 255] = bgRgba;
+      tabBar.style.setProperty("--tab-bg", `rgba(${r}, ${g}, ${b}, ${a / 255})`);
     }
     const activeFg = config.stack_tab_active_fg_rgb || config.button_highlight_fg_rgb;
     const activeBg = config.stack_tab_active_bg_rgb || config.button_highlight_bg_rgb;
     const activeAccent = config.stack_tab_active_accent_rgb || [128, 212, 178];
     tabBar.style.setProperty("--tab-accent", `rgb(${activeAccent.join(", ")})`);
+    const accentPos =
+      typeof config.stack_tab_active_accent_position === "string" &&
+        config.stack_tab_active_accent_position.trim().toLowerCase() === "top"
+        ? "top"
+        : "bottom";
+    tabBar.dataset.accentPosition = accentPos;
     if (activeFg && activeBg) {
       const sameColor =
         activeFg[0] === activeBg[0] &&

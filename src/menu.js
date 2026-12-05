@@ -6,6 +6,7 @@ const MENU_WIDTH = 240;
 const menuMainView = document.getElementById("menu-main-view");
 const registerPanel = document.getElementById("register-group-panel");
 
+const menuRegisterApps = document.getElementById("menu-register-apps");
 const menuRegisterGroup = document.getElementById("menu-register-window-group");
 const windowGroupsList = document.getElementById("window-groups-list");
 const menuEditConfig = document.getElementById("menu-edit-config");
@@ -229,6 +230,15 @@ inputGroupShortcut.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
     submitRegisterGroup();
+  }
+});
+
+menuRegisterApps.addEventListener("click", async () => {
+  await closeMenu();
+  try {
+    await invoke("register_current_desktop_apps");
+  } catch (e) {
+    console.error("register_current_desktop_apps failed:", e);
   }
 });
 

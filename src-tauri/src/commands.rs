@@ -1,5 +1,10 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -16,6 +21,14 @@ const MENU_OFFSET_Y: i32 = 4; // メインウィンドウ下端からのオフ�
 
 fn default_stack_tab_active_accent_rgb() -> [u8; 3] {
     [128, 212, 178]
+}
+
+fn default_stack_tab_bg_rgba() -> [u8; 4] {
+    [32, 32, 32, 128]
+}
+
+fn default_stack_tab_active_accent_position() -> String {
+    "bottom".to_string()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,11 +56,14 @@ pub struct ConfigResponse {
     pub stack_bar_height: i32,
     pub stack_bar_bg_rgba: [u8; 4],
     pub stack_tab_fg_rgb: [u8; 3],
-    pub stack_tab_bg_rgb: [u8; 3],
+    #[serde(default = "default_stack_tab_bg_rgba")]
+    pub stack_tab_bg_rgba: [u8; 4],
     pub stack_tab_active_fg_rgb: [u8; 3],
     pub stack_tab_active_bg_rgb: [u8; 3],
     #[serde(default = "default_stack_tab_active_accent_rgb")]
     pub stack_tab_active_accent_rgb: [u8; 3],
+    #[serde(default = "default_stack_tab_active_accent_position")]
+    pub stack_tab_active_accent_position: String,
     pub stack_tab_max_width: i32,
     pub stack_tab_font_size: i32,
     #[serde(default)]
@@ -82,10 +98,13 @@ pub fn get_config(state: State<AppState>) -> ConfigResponse {
         stack_bar_height: config.stack_bar_height,
         stack_bar_bg_rgba: config.stack_bar_bg_rgba,
         stack_tab_fg_rgb: config.stack_tab_fg_rgb,
-        stack_tab_bg_rgb: config.stack_tab_bg_rgb,
+        stack_tab_bg_rgba: config.stack_tab_bg_rgba,
         stack_tab_active_fg_rgb: config.stack_tab_active_fg_rgb,
         stack_tab_active_bg_rgb: config.stack_tab_active_bg_rgb,
         stack_tab_active_accent_rgb: config.stack_tab_active_accent_rgb,
+        stack_tab_active_accent_position: config
+            .normalized_stack_tab_active_accent_position()
+            .to_string(),
         stack_tab_max_width: config.stack_tab_max_width,
         stack_tab_font_size: config.stack_tab_font_size,
         tile_layouts: Some(config.normalized_tile_layouts()),
@@ -131,10 +150,14 @@ pub fn update_config(state: State<AppState>, app: tauri::AppHandle, new_config: 
         config.stack_bar_height = new_config.stack_bar_height;
         config.stack_bar_bg_rgba = new_config.stack_bar_bg_rgba;
         config.stack_tab_fg_rgb = new_config.stack_tab_fg_rgb;
-        config.stack_tab_bg_rgb = new_config.stack_tab_bg_rgb;
+        config.stack_tab_bg_rgba = new_config.stack_tab_bg_rgba;
         config.stack_tab_active_fg_rgb = new_config.stack_tab_active_fg_rgb;
         config.stack_tab_active_bg_rgb = new_config.stack_tab_active_bg_rgb;
         config.stack_tab_active_accent_rgb = new_config.stack_tab_active_accent_rgb;
+        config.stack_tab_active_accent_position = new_config.stack_tab_active_accent_position;
+        config.stack_tab_active_accent_position = config
+            .normalized_stack_tab_active_accent_position()
+            .to_string();
         config.stack_tab_max_width = new_config.stack_tab_max_width;
         config.stack_tab_font_size = new_config.stack_tab_font_size;
         if let Some(tile_layouts) = new_config.tile_layouts {
@@ -1255,6 +1278,366 @@ pub fn get_app_icon(path: String) -> Option<String> {
     desktop::get_app_icon_base64(&path)
 }
 
+fn sync_apps_from_disk(state: &AppState) {
+    let path = config::config_path();
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Ok(disk_cfg) = toml::from_str::<config::Config>(&content) {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.apps = disk_cfg.apps;
+        }
+    }
+}
+
+fn normalize_optional_work_dir(work_dir: Option<&str>) -> Option<String> {
+    work_dir
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn app_identity_key(app: &config::AppConfig) -> (String, Vec<String>, Option<String>) {
+    (
+        app.path.to_ascii_lowercase(),
+        app.args.clone(),
+        normalize_optional_work_dir(app.work_dir.as_deref()),
+    )
+}
+
+fn collect_app_keys(
+    apps: &[config::AppConfig],
+    seen: &mut HashSet<(String, Vec<String>, Option<String>)>,
+) {
+    for app in apps {
+        if !app.children.is_empty() {
+            collect_app_keys(&app.children, seen);
+        } else if !app.path.trim().is_empty() {
+            seen.insert(app_identity_key(app));
+        }
+    }
+}
+
+/// Pure predicate determining whether a window on the active desktop should be
+/// registered as an app launch button.
+#[allow(clippy::too_many_arguments)]
+pub fn is_registrable_app_window_spec(
+    is_minimized: bool,
+    is_cloaked: bool,
+    width: i32,
+    height: i32,
+    on_current_desktop: bool,
+    class_name: &str,
+    title: &str,
+    process_name: &str,
+    process_path: &str,
+) -> bool {
+    if !on_current_desktop {
+        return false;
+    }
+    if is_cloaked && !is_minimized {
+        return false;
+    }
+    if !is_minimized && (width <= 0 || height <= 0) {
+        return false;
+    }
+    if title.trim().is_empty() || process_path.trim().is_empty() || process_name.trim().is_empty() {
+        return false;
+    }
+    if desktop::is_desktop_app_list_excluded(process_name, title) {
+        return false;
+    }
+    if crate::window_group::EXCLUDED_WINDOW_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(class_name))
+    {
+        return false;
+    }
+    true
+}
+
+/// Collect `path`, `args`, `work_dir` for all apps currently on `current_desktop`.
+pub fn capture_current_desktop_apps(current_desktop: i32) -> Vec<config::AppConfig> {
+    let raw_windows = crate::window_group::enumerate_visible_windows(true);
+    let mut captured = Vec::new();
+
+    for w in raw_windows {
+        let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
+        let on_current_desktop = match winvd::get_desktop_by_window(hwnd) {
+            Ok(d) => d
+                .get_index()
+                .map(|idx| (idx + 1) as i32 == current_desktop)
+                .unwrap_or(!w.is_cloaked),
+            Err(_) => !w.is_cloaked,
+        };
+
+        let width = w.rect.2 - w.rect.0;
+        let height = w.rect.3 - w.rect.1;
+
+        if !is_registrable_app_window_spec(
+            w.is_minimized,
+            w.is_cloaked,
+            width,
+            height,
+            on_current_desktop,
+            &w.class_name,
+            &w.title,
+            &w.process_name,
+            &w.process_path,
+        ) {
+            continue;
+        }
+
+        let (args, work_dir) = if w.process_name.eq_ignore_ascii_case("explorer.exe")
+            && w.class_name.eq_ignore_ascii_case("CabinetWClass")
+        {
+            if let Some(folder) = crate::window_group::get_explorer_folder_path(hwnd) {
+                (
+                    vec![folder.clone()],
+                    crate::window_group::normalize_work_dir(&folder),
+                )
+            } else {
+                (Vec::new(), None)
+            }
+        } else {
+            let params = crate::window_group::read_process_params(w.pid);
+            let args = params
+                .command_line
+                .as_deref()
+                .map(crate::window_group::parse_command_line_args)
+                .unwrap_or_default();
+            (args, params.work_dir)
+        };
+
+        captured.push(config::AppConfig {
+            path: w.process_path,
+            args,
+            work_dir,
+            children: Vec::new(),
+        });
+    }
+
+    captured
+}
+
+/// Append newly discovered apps to `existing`, skipping any entry whose
+/// `(path, args, work_dir)` already exists at top level or inside a folder.
+pub fn merge_registered_apps(
+    existing: &mut Vec<config::AppConfig>,
+    discovered: Vec<config::AppConfig>,
+) -> usize {
+    let mut seen = HashSet::new();
+    collect_app_keys(existing, &mut seen);
+
+    let mut added = 0;
+    for app in discovered {
+        if app.path.trim().is_empty() {
+            continue;
+        }
+        let key = app_identity_key(&app);
+        if seen.insert(key) {
+            existing.push(app);
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Register `path`, `args`, `work_dir` of all apps on the current desktop into
+/// `config.toml`'s `apps` key and notify the taskbar to refresh.
+#[tauri::command]
+pub fn register_current_desktop_apps(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+) -> Result<usize, String> {
+    let current_desktop = *state.current_desktop.lock().unwrap();
+    let discovered = capture_current_desktop_apps(current_desktop);
+
+    sync_apps_from_disk(&state);
+
+    let added = {
+        let mut cfg = state.config.lock().unwrap();
+        let count = merge_registered_apps(&mut cfg.apps, discovered);
+        if count > 0 {
+            config::save_config(&cfg);
+        }
+        count
+    };
+
+    if added > 0 {
+        let _ = app.emit("apps-changed", ());
+    }
+
+    Ok(added)
+}
+
+/// Remove a top-level app/folder button or a child item inside a folder.
+/// Unwraps single-child folders and removes empty folders.
+pub fn remove_app_button(
+    apps: &mut Vec<config::AppConfig>,
+    index: usize,
+    child_index: Option<usize>,
+    path: &str,
+    args: &[String],
+    work_dir: Option<&str>,
+) -> bool {
+    let norm_wd = normalize_optional_work_dir(work_dir);
+    let target_matches = |item: &config::AppConfig| {
+        item.path.eq_ignore_ascii_case(path)
+            && item.args == args
+            && normalize_optional_work_dir(item.work_dir.as_deref()) == norm_wd
+    };
+
+    match child_index {
+        None => {
+            if let Some(item) = apps.get(index) {
+                if item.children.is_empty() && target_matches(item) {
+                    apps.remove(index);
+                    return true;
+                }
+                if !item.children.is_empty() && path.is_empty() {
+                    apps.remove(index);
+                    return true;
+                }
+            }
+            if !path.is_empty() {
+                if let Some(pos) = apps
+                    .iter()
+                    .position(|a| a.children.is_empty() && target_matches(a))
+                {
+                    apps.remove(pos);
+                    return true;
+                }
+            }
+            false
+        }
+        Some(ci) => {
+            if index >= apps.len() || apps[index].children.is_empty() {
+                return false;
+            }
+            let folder = &mut apps[index];
+            let pos = if folder.children.get(ci).is_some_and(target_matches) {
+                Some(ci)
+            } else {
+                folder.children.iter().position(target_matches)
+            };
+            let Some(pos) = pos else {
+                return false;
+            };
+            folder.children.remove(pos);
+            if folder.children.is_empty() {
+                apps.remove(index);
+            } else if folder.children.len() == 1 {
+                let remaining = folder.children.remove(0);
+                apps[index] = remaining;
+            }
+            true
+        }
+    }
+}
+
+/// Show a native Windows OK/Cancel confirmation dialog box ("アプリ起動ボタン消去確認").
+/// If the user chooses OK, remove the target app launch button from `config.toml` and
+/// emit `apps-changed`.
+#[tauri::command]
+pub async fn confirm_delete_app_button(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    index: usize,
+    child_index: Option<usize>,
+    path: String,
+    args: Vec<String>,
+    work_dir: Option<String>,
+) -> Result<bool, String> {
+    if state.app_delete_dialog_open.swap(true, Ordering::SeqCst) {
+        return Ok(false);
+    }
+
+    let message = if path.is_empty() && child_index.is_none() {
+        let cfg = state.config.lock().unwrap();
+        cfg.apps
+            .get(index)
+            .filter(|a| !a.children.is_empty())
+            .map(|a| {
+                let names: Vec<String> = a
+                    .children
+                    .iter()
+                    .map(|c| {
+                        Path::new(&c.path)
+                            .file_stem()
+                            .or_else(|| Path::new(&c.path).file_name())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| c.path.clone())
+                    })
+                    .collect();
+                format!(
+                    "このフォルダ（{}個のアプリ起動ボタン）を削除しますか？\n\n{}",
+                    names.len(),
+                    names.join(", ")
+                )
+            })
+            .unwrap_or_else(|| "このアプリ起動ボタンを削除しますか？".to_string())
+    } else {
+        let display_name = Path::new(&path)
+            .file_stem()
+            .or_else(|| Path::new(&path).file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        let detail = if args.is_empty() {
+            path.clone()
+        } else {
+            format!("{} {}", path, args.join(" "))
+        };
+        format!(
+            "このアプリ起動ボタンを削除しますか？\n\n{}\n{}",
+            display_name, detail
+        )
+    };
+    let title = "アプリ起動ボタン消去確認".to_string();
+
+    let confirmed = tauri::async_runtime::spawn_blocking(move || {
+        let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let res = unsafe {
+            MessageBoxW(
+                HWND(std::ptr::null_mut()),
+                PCWSTR(msg_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        };
+        res == IDOK
+    })
+    .await
+    .map_err(|e| {
+        state.app_delete_dialog_open.store(false, Ordering::SeqCst);
+        format!("dialog task failed: {}", e)
+    })?;
+
+    let mut deleted = false;
+    if confirmed {
+        sync_apps_from_disk(&state);
+        let mut cfg = state.config.lock().unwrap();
+        if remove_app_button(
+            &mut cfg.apps,
+            index,
+            child_index,
+            &path,
+            &args,
+            work_dir.as_deref(),
+        ) {
+            config::save_config(&cfg);
+            deleted = true;
+        }
+    }
+
+    state.app_delete_dialog_open.store(false, Ordering::SeqCst);
+
+    if deleted {
+        let _ = app.emit("apps-changed", ());
+    }
+
+    Ok(deleted)
+}
+
 /// Resize the main window to exactly fit the rendered taskbar content width.
 /// Called from JS after DOM is fully laid out.
 #[tauri::command]
@@ -1551,5 +1934,200 @@ mod tests {
 
         // Prev active closed -> falls back to main (10)
         assert_eq!(choose_active_stack_hwnd(&stack, None, Some(99)), Some(10));
+    }
+
+    #[test]
+    fn registrable_app_window_spec_includes_minimized_on_current_desktop_and_excludes_others() {
+        // Normal visible window on current desktop -> included
+        assert!(is_registrable_app_window_spec(
+            false,
+            false,
+            800,
+            600,
+            true,
+            "Notepad",
+            "Untitled",
+            "notepad.exe",
+            r"C:\Windows\notepad.exe"
+        ));
+
+        // Minimized window on current desktop -> included (even if cloaked UWP)
+        assert!(is_registrable_app_window_spec(
+            true,
+            true,
+            160,
+            28,
+            true,
+            "ApplicationFrameWindow",
+            "電卓",
+            "CalculatorApp.exe",
+            r"C:\Program Files\WindowsApps\CalculatorApp.exe"
+        ));
+
+        // Pre-warmed hidden cloaked window (not minimized) -> excluded
+        assert!(!is_registrable_app_window_spec(
+            false,
+            true,
+            800,
+            600,
+            true,
+            "ApplicationFrameWindow",
+            "設定",
+            "SystemSettings.exe",
+            r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe"
+        ));
+
+        // Window on another virtual desktop -> excluded
+        assert!(!is_registrable_app_window_spec(
+            false,
+            true,
+            800,
+            600,
+            false,
+            "Notepad",
+            "Other Desktop",
+            "notepad.exe",
+            r"C:\Windows\notepad.exe"
+        ));
+
+        // Shell / tile_wm windows -> excluded
+        assert!(!is_registrable_app_window_spec(
+            false,
+            false,
+            1920,
+            1080,
+            true,
+            "Progman",
+            "Program Manager",
+            "explorer.exe",
+            r"C:\Windows\explorer.exe"
+        ));
+        assert!(!is_registrable_app_window_spec(
+            false,
+            false,
+            800,
+            40,
+            true,
+            "Window",
+            "tile_wm",
+            "tile_wm.exe",
+            r"H:\prj\tile_wm\tile_wm.exe"
+        ));
+    }
+
+    #[test]
+    fn merge_registered_apps_deduplicates_top_level_and_folder_children() {
+        let mut existing = vec![
+            config::AppConfig {
+                path: r"C:\Windows\notepad.exe".into(),
+                args: vec![],
+                work_dir: Some(r"C:\Users\me".into()),
+                children: vec![],
+            },
+            config::AppConfig {
+                path: String::new(),
+                args: vec![],
+                work_dir: None,
+                children: vec![config::AppConfig {
+                    path: r"C:\Windows\System32\cmd.exe".into(),
+                    args: vec!["/K".into()],
+                    work_dir: Some(r"H:\prj".into()),
+                    children: vec![],
+                }],
+            },
+        ];
+
+        let discovered = vec![
+            // Duplicate of top-level (different case in path/work_dir) -> skipped
+            config::AppConfig {
+                path: r"c:\windows\notepad.exe".into(),
+                args: vec![],
+                work_dir: Some(r"c:\users\me".into()),
+                children: vec![],
+            },
+            // Duplicate of folder child -> skipped
+            config::AppConfig {
+                path: r"C:\Windows\System32\cmd.exe".into(),
+                args: vec!["/K".into()],
+                work_dir: Some(r"H:\prj".into()),
+                children: vec![],
+            },
+            // New explorer with folder arg -> added
+            config::AppConfig {
+                path: r"C:\Windows\explorer.exe".into(),
+                args: vec![r"H:\prj\tile_wm".into()],
+                work_dir: Some(r"H:\prj\tile_wm".into()),
+                children: vec![],
+            },
+            // Duplicate within discovered batch -> added once
+            config::AppConfig {
+                path: r"C:\Windows\explorer.exe".into(),
+                args: vec![r"H:\prj\tile_wm".into()],
+                work_dir: Some(r"H:\prj\tile_wm".into()),
+                children: vec![],
+            },
+        ];
+
+        let added = merge_registered_apps(&mut existing, discovered);
+        assert_eq!(added, 1);
+        assert_eq!(existing.len(), 3);
+        assert_eq!(existing[2].path, r"C:\Windows\explorer.exe");
+        assert_eq!(existing[2].args, vec![r"H:\prj\tile_wm"]);
+    }
+
+    #[test]
+    fn remove_app_button_removes_top_level_and_unwraps_folder() {
+        let mut apps = vec![
+            config::AppConfig {
+                path: r"C:\a.exe".into(),
+                args: vec![],
+                work_dir: None,
+                children: vec![],
+            },
+            config::AppConfig {
+                path: String::new(),
+                args: vec![],
+                work_dir: None,
+                children: vec![
+                    config::AppConfig {
+                        path: r"C:\b.exe".into(),
+                        args: vec!["--one".into()],
+                        work_dir: Some(r"C:\".into()),
+                        children: vec![],
+                    },
+                    config::AppConfig {
+                        path: r"C:\c.exe".into(),
+                        args: vec![],
+                        work_dir: None,
+                        children: vec![],
+                    },
+                ],
+            },
+        ];
+
+        // Remove child 0 from folder -> folder unwraps into single app C:\c.exe
+        assert!(remove_app_button(
+            &mut apps,
+            1,
+            Some(0),
+            r"C:\b.exe",
+            &["--one".to_string()],
+            Some(r"C:\"),
+        ));
+        assert_eq!(apps.len(), 2);
+        assert!(apps[1].children.is_empty());
+        assert_eq!(apps[1].path, r"C:\c.exe");
+
+        // Remove top-level app 0
+        assert!(remove_app_button(
+            &mut apps,
+            0,
+            None,
+            r"C:\a.exe",
+            &[],
+            None
+        ));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].path, r"C:\c.exe");
     }
 }

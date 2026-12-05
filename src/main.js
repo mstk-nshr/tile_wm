@@ -284,7 +284,10 @@ async function loadConfig() {
   }
 }
 
+let renderAppsGen = 0;
+
 async function renderAppsSection() {
+  const myGen = ++renderAppsGen;
   const appsSection = document.getElementById("apps-section");
   if (!appsSection) return;
   appsSection.innerHTML = "";
@@ -296,6 +299,7 @@ async function renderAppsSection() {
       prevSep.style.display = "none";
     }
     appsSection.style.display = "none";
+    requestAnimationFrame(() => fitWindowToContent(true));
     return;
   }
 
@@ -305,7 +309,9 @@ async function renderAppsSection() {
   }
   appsSection.style.display = "flex";
 
-  for (const app of apps) {
+  for (let appIndex = 0; appIndex < apps.length; appIndex++) {
+    if (myGen !== renderAppsGen) return;
+    const app = apps[appIndex];
     const isFolder = Array.isArray(app.children) && app.children.length > 0;
     const btn = document.createElement("button");
     btn.className = isFolder ? "app-btn folder-btn" : "app-btn";
@@ -359,6 +365,29 @@ async function renderAppsSection() {
         hoverTimer = setTimeout(() => showFolderPopup(btn, app), 150);
       });
       btn.addEventListener("mouseleave", () => clearTimeout(hoverTimer));
+
+      // Middle-click shows confirmation dialog and removes this folder if OK
+      btn.addEventListener("auxclick", async (e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        e.stopPropagation();
+        await invoke("hide_folder_popup").catch(() => {});
+        try {
+          const deleted = await invoke("confirm_delete_app_button", {
+            index: appIndex,
+            childIndex: null,
+            path: "",
+            args: [],
+            workDir: null,
+          });
+          if (deleted) {
+            config = await invoke("get_config");
+            await renderAppsSection();
+          }
+        } catch (err) {
+          console.error("confirm_delete_app_button failed:", err);
+        }
+      });
     } else {
       btn.addEventListener("click", async () => {
         try {
@@ -372,20 +401,26 @@ async function renderAppsSection() {
         }
       });
 
-      // Middle-click removes this app from the apps bar
+      // Middle-click shows confirmation dialog and removes this app from the apps bar if OK
       btn.addEventListener("auxclick", async (e) => {
         if (e.button !== 1) return;
         e.preventDefault();
         e.stopPropagation();
-        const idx = config.apps.indexOf(app);
-        if (idx < 0) return;
-        config.apps.splice(idx, 1);
         try {
-          await invoke("update_config", { newConfig: config });
+          const deleted = await invoke("confirm_delete_app_button", {
+            index: appIndex,
+            childIndex: null,
+            path: app.path,
+            args: app.args || [],
+            workDir: app.work_dir || null,
+          });
+          if (deleted) {
+            config = await invoke("get_config");
+            await renderAppsSection();
+          }
         } catch (err) {
-          console.error("update_config failed:", err);
+          console.error("confirm_delete_app_button failed:", err);
         }
-        await renderAppsSection();
       });
     }
     // Prevent middle-click autoscroll
@@ -405,6 +440,7 @@ async function renderAppsSection() {
         cell.className = "folder-cell";
         grid.appendChild(cell);
         const src = await getAppIcon(child.path);
+        if (myGen !== renderAppsGen) return;
         if (src) {
           const img = document.createElement("img");
           img.src = src;
@@ -414,6 +450,7 @@ async function renderAppsSection() {
       }
     } else {
       const src = await getAppIcon(app.path);
+      if (myGen !== renderAppsGen) return;
       if (src) {
         const img = document.createElement("img");
         img.src = src;
@@ -426,7 +463,9 @@ async function renderAppsSection() {
     }
   }
 
-  requestAnimationFrame(() => fitWindowToContent(true));
+  if (myGen === renderAppsGen) {
+    requestAnimationFrame(() => fitWindowToContent(true));
+  }
 }
 
 function getTileLayouts() {
