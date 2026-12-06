@@ -48,7 +48,9 @@ Automatically arranges windows on the active virtual desktop according to the se
 
 The taskbar provides a **Float** button (<img src="public/icons/float.png" width="20" alt="float"/> no tiling / free placement) and **customizable tiling buttons** whose count and initial layouts are configured by `tile_layouts` in `config.toml` (defaults to 3 buttons: `lr_left`, `lr_split_r_main_l`, `grid4_tl`). Adding or removing entries in `tile_layouts` changes the number of tiling buttons displayed on the taskbar (an empty array `[]` shows only the Float button; empty strings `""` are automatically filled with fallback layouts).
 
-Right-clicking any tiling button opens a **4×4 layout picker popup** where you can choose from **16 preset layouts**. Selecting a candidate immediately updates the button icon and its tiling behavior, and persists the assignment to `config.toml` (`tile_layouts`).
+Right-clicking any tiling button opens a **4×4 layout picker popup** where you can choose from **16 preset layouts**. After you pick a layout, a dialog asks whether to **change** the clicked button's layout (Yes), **add** a new tiling button with that layout (No), or cancel. Changing immediately updates the button icon and its tiling behavior; adding appends a new button. Either way the result is persisted to `config.toml` (`tile_layouts`).
+
+Middle-clicking (mouse wheel button) a tiling button **deletes** it (the last remaining tiling button cannot be deleted).
 
 | Icon | Layout ID | Layout (Main Window Position) |
 |------|-----------|-------------------------------|
@@ -76,7 +78,7 @@ Right-clicking any tiling button opens a **4×4 layout picker popup** where you 
 ### 🔄 Layout Cycle / Customization
 
 - **Cycle**: Clicking the currently active tiling button again rotates windows across slots so the next window moves into the main area
-- **Customize Button**: Right-clicking any tiling button lets you pick any of the 16 layouts; if the button is currently active, the new layout is applied immediately to the current desktop. You can also change the number of buttons by adding/removing entries in `tile_layouts` in `config.toml`
+- **Customize Button**: Right-clicking any tiling button lets you pick any of the 16 layouts and choose to change that button or add a new one; middle-clicking a tiling button deletes it (the last one is protected). If a changed button is currently active, the new layout is applied immediately to the current desktop. You can also change the number of buttons by adding/removing entries in `tile_layouts` in `config.toml`
 
 ### 📌 Float Mode
 

@@ -1,6 +1,6 @@
 {
   "productName": "tile_wm",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "identifier": "com.tile-wm.desktop",
   "build": {
     "frontendDist": "../dist",
