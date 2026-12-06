@@ -44,10 +44,15 @@ async function refresh() {
     btn.addEventListener("mouseleave", () => setCaption(activeMeta.label));
     btn.addEventListener("click", async () => {
       try {
-        await invoke("select_tile_layout", {
-          slot: currentSlot,
-          layout: layout.id,
-        });
+        const action = await invoke("ask_layout_action");
+        if (action === "change") {
+          await invoke("select_tile_layout", {
+            slot: currentSlot,
+            layout: layout.id,
+          });
+        } else if (action === "add") {
+          await invoke("add_tile_layout", { layout: layout.id });
+        }
       } catch (e) {
         console.error("select_tile_layout failed:", e);
       }

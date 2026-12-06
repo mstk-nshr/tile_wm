@@ -492,6 +492,22 @@ function attachTilingButtonEvents(btn) {
   });
 
   if (btn.dataset.slot !== undefined) {
+    btn.addEventListener("mousedown", (e) => {
+      if (e.button === 1) e.preventDefault();
+    });
+    btn.addEventListener("auxclick", async (e) => {
+      if (e.button !== 1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (getTileLayouts().length <= 1) return;
+      const slot = parseInt(btn.dataset.slot, 10);
+      if (isNaN(slot)) return;
+      try {
+        await invoke("delete_tile_layout", { slot });
+      } catch (err) {
+        console.error("delete_tile_layout failed:", err);
+      }
+    });
     btn.addEventListener("contextmenu", async (e) => {
       e.preventDefault();
       e.stopPropagation();

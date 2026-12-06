@@ -99,6 +99,104 @@ pub fn select_tile_layout(
     Ok(layouts)
 }
 
+/// Ask whether to change the slot's layout, add a new tile button, or cancel.
+/// Returns "change", "add" or "cancel".
+#[tauri::command]
+pub async fn ask_layout_action() -> Result<String, String> {
+    let res = tauri::async_runtime::spawn_blocking(|| {
+        let msg: Vec<u16> = "レイアウトを変更しますか、それとも新しいtileボタンとして追加しますか？\n\n［はい］変更　／　［いいえ］追加　／　［キャンセル］中止"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let title: Vec<u16> = "タイルレイアウト"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                HWND(std::ptr::null_mut()),
+                windows::core::PCWSTR(msg.as_ptr()),
+                windows::core::PCWSTR(title.as_ptr()),
+                MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(if res == IDYES {
+        "change"
+    } else if res == IDNO {
+        "add"
+    } else {
+        "cancel"
+    }
+    .to_string())
+}
+
+/// Append a new tile button with `layout`.
+#[tauri::command]
+pub fn add_tile_layout(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    layout: String,
+) -> Result<Vec<String>, String> {
+    let canonical = TilingMode::from_layout_id(&layout)
+        .ok_or_else(|| format!("unknown tile layout: {}", layout))?
+        .as_str()
+        .to_string();
+    let (slot, layouts) = {
+        let mut cfg = state.config.lock().unwrap();
+        let mut vec = cfg.normalized_tile_layouts();
+        vec.push(canonical.clone());
+        cfg.tile_layouts = vec;
+        config::save_config(&cfg);
+        (cfg.tile_layouts.len() - 1, cfg.tile_layouts.clone())
+    };
+    hide_layout_picker(app.clone());
+    let _ = app.emit(
+        "tile-layouts-changed",
+        TileLayoutsChangedPayload {
+            slot,
+            layout: String::new(),
+            layouts: layouts.clone(),
+        },
+    );
+    Ok(layouts)
+}
+
+/// Remove tile button `slot`. The last remaining button cannot be removed.
+#[tauri::command]
+pub fn delete_tile_layout(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    slot: usize,
+) -> Result<Vec<String>, String> {
+    let layouts = {
+        let mut cfg = state.config.lock().unwrap();
+        let mut vec = cfg.normalized_tile_layouts();
+        if vec.len() <= 1 {
+            return Err("last tile button cannot be deleted".to_string());
+        }
+        if slot >= vec.len() {
+            return Err(format!("invalid tile button slot: {}", slot));
+        }
+        vec.remove(slot);
+        cfg.tile_layouts = vec;
+        config::save_config(&cfg);
+        cfg.tile_layouts.clone()
+    };
+    hide_layout_picker(app.clone());
+    let _ = app.emit(
+        "tile-layouts-changed",
+        TileLayoutsChangedPayload {
+            slot,
+            layout: String::new(),
+            layouts: layouts.clone(),
+        },
+    );
+    Ok(layouts)
+}
+
 /// Show the layout picker popup for taskbar button `slot` (0..tile_layouts.len()).
 /// `(x, y, w, h)` is the clicked button's rect in physical pixels; `pop_w`/`pop_h` the popup size in physical pixels.
 #[tauri::command]
