@@ -80,12 +80,6 @@ Middle-clicking (mouse wheel button) a tiling button **deletes** it (the last re
 - **Cycle**: Clicking the currently active tiling button again rotates windows across slots so the next window moves into the main area
 - **Customize Button**: Right-clicking any tiling button lets you pick any of the 16 layouts and choose to change that button or add a new one; middle-clicking a tiling button deletes it (the last one is protected). If a changed button is currently active, the new layout is applied immediately to the current desktop. You can also change the number of buttons by adding/removing entries in `tile_layouts` in `config.toml`
 
-### 📌 Float Mode
-
-- In Float mode, dragging the taskbar menu button (⋮) moves the taskbar to any position on the screen
-- Float position is automatically saved to the configuration file and restored on next startup
-- While floating, the window list and desktop switching functions remain available
-
 ### 🎯 Window Drag & Drop (Moving Between Virtual Desktops)
 
 - Dragging an application icon on the taskbar to another desktop button moves that window to the destination virtual desktop
@@ -124,6 +118,7 @@ Using a low-level keyboard hook (`WH_KEYBOARD_LL`), the following hotkeys are pr
 
 Clicking the menu button (⋮) at the left end of the taskbar displays a context menu:
 
+- **🚀 Add App Button** - Add apprication launch buttons of all apps in the current desktop
 - **📦 window-group登録** — Capture all non-minimized windows taller than 300px on the current desktop (executable path, position, size, working directory, and command-line arguments) and save them to `config.toml` with a group name and shortcut key (`0-9`, `A-Z`)
 - **Saved window-groups** — Displays saved group names and shortcuts in the menu; clicking an item or pressing its shortcut key while the menu is open launches all saved apps and restores their remembered positions and sizes (right-click to delete with confirmation dialog)
 - **📝 Edit config.toml** — Open the configuration file in the default editor
@@ -132,6 +127,11 @@ Clicking the menu button (⋮) at the left end of the taskbar displays a context
 - **Exit** — Exit the application
 
 The menu automatically closes when the `Escape` key is pressed or focus is lost.
+
+### 📌 Floatting Taskbar
+
+- Dragging the background area of taskbar - such as left space of the menu button (⋮) - moves the taskbar to any position on the screen
+- Float position is automatically saved to the configuration file and restored on next startup
 
 ### ⚙️ Configuration File
 
@@ -203,6 +203,7 @@ It can also be opened directly via the menu's **📝 Edit config.toml**.
 | `button_highlight_fg_rgb` | integer array | `[255, 255, 255]` | Button hover text color (RGB) |
 | `button_highlight_bg_rgb` | integer array | `[53, 155, 234]` | Button hover background color (RGB) |
 | `flip_main` | boolean | `false` | Flip left/right orientation for `Win + Arrow` snapping |
+| `window_shadow` | boolean | `false` | Draw the OS drop shadow around tile_wm's own windows |
 | `tile_layouts` | string array | `["lr_left", "lr_split_r_main_l", "grid4_tl"]` | Layout IDs assigned to the taskbar tiling buttons; the array length determines how many tiling buttons are shown (see layout table above; `[]` shows Float only) |
 | `min_window_height` | integer | `220` | Minimum window height for tiling (pixels) |
 | `top_spacing` | integer | `55` | Top screen margin (taskbar height) |

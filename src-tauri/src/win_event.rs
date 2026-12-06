@@ -256,6 +256,17 @@ pub fn listen_maximize_events(app_handle: tauri::AppHandle) {
             .map(|h| HWND(h.0));
 
         unsafe {
+            // Keep tile_wm windows above the Windows taskbar (which is also
+            // topmost and re-raises itself when activated).
+            if !was_lowered {
+                keep_above_taskbar(tile_hwnd);
+                if let Some(sb) = stack_bar_hwnd {
+                    if IsWindowVisible(sb).as_bool() {
+                        keep_above_taskbar(sb);
+                    }
+                }
+            }
+
             let foreground = GetForegroundWindow();
 
             // Skip if invalid (no foreground window / desktop focused)
@@ -283,7 +294,9 @@ pub fn listen_maximize_events(app_handle: tauri::AppHandle) {
                 ..WINDOWPLACEMENT::default()
             };
 
-            let is_max_or_fs = if GetWindowPlacement(foreground, &mut placement).is_ok() {
+            let is_max_or_fs = if is_shell_window(foreground) {
+                false
+            } else if GetWindowPlacement(foreground, &mut placement).is_ok() {
                 placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 || is_window_fullscreen(foreground)
             } else {
                 is_window_fullscreen(foreground)
@@ -307,8 +320,47 @@ pub fn listen_maximize_events(app_handle: tauri::AppHandle) {
     }
 }
 
+/// If a Windows taskbar window sits above `hwnd` in the z-order, re-assert HWND_TOPMOST.
+unsafe fn keep_above_taskbar(hwnd: HWND) {
+    let mut cur = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+    let mut guard = 0;
+    while !cur.is_invalid() && guard < 512 {
+        let mut buf = [0u16; 32];
+        let n = GetClassNameW(cur, &mut buf) as usize;
+        let class = String::from_utf16_lossy(&buf[..n]);
+        if class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            return;
+        }
+        cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+        guard += 1;
+    }
+}
+
+/// Desktop / taskbar shell windows are never "maximized" apps even though they cover the monitor.
+unsafe fn is_shell_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut buf) as usize;
+    let class = String::from_utf16_lossy(&buf[..n]);
+    matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
 /// Helper function to check if a window is fullscreen (occupies the entire monitor).
 unsafe fn is_window_fullscreen(hwnd: HWND) -> bool {
+    if is_shell_window(hwnd) {
+        return false;
+    }
     let mut rect = windows::Win32::Foundation::RECT::default();
     if GetWindowRect(hwnd, &mut rect).is_err() {
         return false;

@@ -38,6 +38,7 @@ img {
   flex-shrink: 0;
   height: 44px;
   background: rgb(32, 32, 32);
+  border-radius: 8px;
   gap: 4px;
   padding: 1px;
   -webkit-app-region: drag;

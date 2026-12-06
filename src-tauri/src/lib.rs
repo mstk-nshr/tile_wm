@@ -148,6 +148,32 @@ pub fn run() {
                 config.window_y,
             )?;
 
+            // Apply window_shadow setting to tile_wm's pre-created windows.
+            // With shadow on, let DWM round the corners. With shadow off, DWM would
+            // re-enable the shadow when rounding, so the main bar is rounded via CSS instead.
+            for label in ["main", "menu", "stack_bar", "layout_picker"] {
+                if let Some(w) = app.get_webview_window(label) {
+                    let _ = w.set_shadow(config.window_shadow);
+                    if config.window_shadow {
+                        if let Ok(h) = w.hwnd() {
+                            unsafe {
+                                use windows::Win32::Foundation::HWND;
+                                use windows::Win32::Graphics::Dwm::{
+                                    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE,
+                                };
+                                let pref: i32 = 2; // DWMWCP_ROUND
+                                let _ = DwmSetWindowAttribute(
+                                    HWND(h.0),
+                                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                                    &pref as *const _ as *const std::ffi::c_void,
+                                    std::mem::size_of::<i32>() as u32,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             // Configure pre-created stack_bar window (borderless + WS_EX_TOOLWINDOW)
             stack_bar::init_stack_bar(app.handle());
 

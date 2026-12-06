@@ -18,6 +18,25 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Primary monitor work area (excludes the Windows taskbar): (x, y, w, h).
+fn primary_work_area() -> (i32, i32, i32, i32) {
+    let mut rc = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if ok && rc.right > rc.left && rc.bottom > rc.top {
+        (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    } else {
+        unsafe { (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+    }
+}
+
 use crate::config;
 use crate::desktop;
 use crate::tiling;
@@ -445,13 +464,12 @@ pub fn swap_windows_internal(
         return false;
     }
 
-    let monitor_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let monitor_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let (work_x, work_y, work_w, work_h) = primary_work_area();
     let config_tiling = tiling::TilingConfig {
-        monitor_x: 0,
-        monitor_y: 0,
-        monitor_w: monitor_w as i32,
-        monitor_h: monitor_h as i32,
+        monitor_x: work_x,
+        monitor_y: work_y,
+        monitor_w: work_w,
+        monitor_h: work_h,
         split_ratio_x: config.split_ratio_x,
         split_ratio_y: config.split_ratio_y,
         flip_main: config.flip_main,
@@ -649,14 +667,13 @@ fn apply_tiling_internal_with_options(
     }
 
     // Get primary monitor work area
-    let monitor_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let monitor_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let (work_x, work_y, work_w, work_h) = primary_work_area();
 
     let config_tiling = tiling::TilingConfig {
-        monitor_x: 0,
-        monitor_y: 0,
-        monitor_w: monitor_w as i32,
-        monitor_h: monitor_h as i32,
+        monitor_x: work_x,
+        monitor_y: work_y,
+        monitor_w: work_w,
+        monitor_h: work_h,
         split_ratio_x: config.split_ratio_x,
         split_ratio_y: config.split_ratio_y,
         flip_main: config.flip_main,

@@ -53,6 +53,8 @@ pub struct Config {
     pub button_highlight_fg_rgb: [u8; 3],
     pub button_highlight_bg_rgb: [u8; 3],
     pub flip_main: bool,
+    /// Draw the OS drop shadow around tile_wm's own windows (default: false).
+    pub window_shadow: bool,
     pub min_window_height: i32,
     pub top_spacing: i32,
     pub bottom_spacing: i32,
@@ -130,12 +132,13 @@ impl Default for Config {
             exclude_processes: vec!["tile_wm.exe".to_string()],
             window_x: 12,
             window_y: 7,
-            window_bg_rgba: [32, 32, 32, 255],
+            window_bg_rgba: [11, 11, 11, 88],
             button_fg_rgb: [136, 136, 136],
             button_bg_rgb: [32, 32, 32],
             button_highlight_fg_rgb: [255, 255, 255],
             button_highlight_bg_rgb: [53, 155, 234],
             flip_main: false,
+            window_shadow: false,
             min_window_height: 220,
             top_spacing: 55,
             bottom_spacing: 10,
@@ -261,6 +264,7 @@ pub fn render_config_preserving_comments(existing: &str, config: &Config) -> Str
         &config.button_highlight_bg_rgb,
     );
     set_bool(root, "flip_main", config.flip_main);
+    set_bool(root, "window_shadow", config.window_shadow);
     set_i64(root, "min_window_height", config.min_window_height as i64);
     set_i64(root, "top_spacing", config.top_spacing as i64);
     set_i64(root, "bottom_spacing", config.bottom_spacing as i64);
@@ -578,10 +582,10 @@ flip_main = false # inline flip comment
 # tab-bar の高さ
 stack_bar_height = 28
 stack_bar_bg_rgba = [
-    32,
-    32,
-    32,
-    245,
+    11,
+    11,
+    11,
+    11,
 ]
 
 # Apps section comment
