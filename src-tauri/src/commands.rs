@@ -1024,6 +1024,17 @@ pub fn open_help_url() {
 /// If the menu window doesn't exist yet, it will be created lazily on first call.
 #[tauri::command]
 pub async fn show_menu_window(app: tauri::AppHandle) -> Result<(), String> {
+    // Toggle: if the menu is already shown, close it instead
+    if let Some(menu) = app.get_webview_window("menu") {
+        let shown = app
+            .try_state::<crate::AppState>()
+            .map(|s| *s.menu_shown.lock().unwrap())
+            .unwrap_or(false);
+        if shown && menu.is_visible().unwrap_or(false) {
+            return hide_menu_window(app);
+        }
+    }
+
     // Get main window rect to position the menu below/right of it
     let main = app
         .get_webview_window("main")

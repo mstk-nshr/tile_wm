@@ -119,7 +119,7 @@ Using a low-level keyboard hook (`WH_KEYBOARD_LL`), the following hotkeys are pr
 Clicking the menu button (⋮) at the left end of the taskbar displays a context menu:
 
 - **🚀 Add App Button** - Add apprication launch buttons of all apps in the current desktop
-- **📦 window-group登録** — Capture all non-minimized windows taller than 300px on the current desktop (executable path, position, size, working directory, and command-line arguments) and save them to `config.toml` with a group name and shortcut key (`0-9`, `A-Z`)
+- **📦 Register Window-Group** — Capture all non-minimized windows taller than 300px on the current desktop (executable path, position, size, working directory, and command-line arguments) and save them to `config.toml` with a group name and shortcut key (`0-9`, `A-Z`)
 - **Saved window-groups** — Displays saved group names and shortcuts in the menu; clicking an item or pressing its shortcut key while the menu is open launches all saved apps and restores their remembered positions and sizes (right-click to delete with confirmation dialog)
 - **📝 Edit config.toml** — Open the configuration file in the default editor
 - **❓ Help** — Show version information and a brief usage guide
