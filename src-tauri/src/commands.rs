@@ -2528,6 +2528,53 @@ pub fn focus_window(hwnd: isize) {
     }
 }
 
+/// Restore (if minimized) and bring the given window to the foreground **without**
+/// toggling minimize. Used after moving a window to another desktop via drag & drop:
+/// the moved window is usually the only/top window on the target desktop, so
+/// `focus_window` would treat it as "already active" and minimize it instead.
+#[tauri::command]
+pub fn activate_window(hwnd: isize) {
+    unsafe {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+
+        let win_hwnd = HWND(hwnd as *mut std::ffi::c_void);
+        if !IsWindow(win_hwnd).as_bool() {
+            return;
+        }
+
+        // Restore from minimized state so the window is shown as a normal window.
+        if IsIconic(win_hwnd).as_bool() {
+            let _ = ShowWindow(win_hwnd, SW_RESTORE);
+            if IsIconic(win_hwnd).as_bool() {
+                let _ = SendMessageTimeoutW(
+                    win_hwnd,
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_RESTORE as usize),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    None,
+                );
+            }
+        }
+
+        // Bring to top and foreground (attach thread input if another process holds foreground)
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        if fg_thread != 0 && fg_thread != me {
+            let _ = AttachThreadInput(me, fg_thread, true);
+            let _ = BringWindowToTop(win_hwnd);
+            let _ = SetForegroundWindow(win_hwnd);
+            let _ = AttachThreadInput(me, fg_thread, false);
+        } else {
+            let _ = BringWindowToTop(win_hwnd);
+            let _ = SetForegroundWindow(win_hwnd);
+        }
+    }
+}
+
 #[tauri::command]
 pub fn close_window(hwnd: isize) {
     unsafe {

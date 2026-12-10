@@ -741,7 +741,9 @@ function setupGlobalDragAndDrop() {
       try {
         await invoke("move_window_to_desktop", { hwnd, desktopNumber: targetDesktop });
         await switchDesktop(targetDesktop);
-        await invoke("focus_window", { hwnd });
+        // Restore/activate without toggling minimize: the moved window is usually the
+        // only/top window on the target desktop, so focus_window would minimize it.
+        await invoke("activate_window", { hwnd });
       } catch (err) {
         console.error("Failed to drag-and-drop move window:", err);
       }

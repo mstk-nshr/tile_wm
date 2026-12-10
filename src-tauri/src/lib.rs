@@ -220,6 +220,7 @@ pub fn run() {
             commands::update_config,
             commands::get_desktop_apps,
             commands::focus_window,
+            commands::activate_window,
             commands::close_window,
             commands::move_window_to_desktop,
             commands::get_desktops,
