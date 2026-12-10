@@ -588,6 +588,13 @@ pub(crate) fn enumerate_visible_windows(include_cloaked: bool) -> Vec<RawVisible
                 process_path = real_path;
                 process_name = exe_file_name(&process_path);
             }
+        } else if process_name.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+            if let Some((real_name, real_path)) =
+                crate::desktop::resolve_uwp_window_process(hwnd, pid)
+            {
+                process_name = real_name;
+                process_path = real_path;
+            }
         }
 
         ctx.windows.push(RawVisibleWindow {

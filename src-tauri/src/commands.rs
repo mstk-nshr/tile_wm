@@ -33,7 +33,14 @@ fn primary_work_area() -> (i32, i32, i32, i32) {
     if ok && rc.right > rc.left && rc.bottom > rc.top {
         (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
     } else {
-        unsafe { (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+        unsafe {
+            (
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            )
+        }
     }
 }
 
@@ -1290,10 +1297,10 @@ pub(crate) struct SpawnedApp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ManifestAppEntry {
-    id: String,
-    executable: String,
-    aliases: Vec<String>,
+pub(crate) struct ManifestAppEntry {
+    pub(crate) id: String,
+    pub(crate) executable: String,
+    pub(crate) aliases: Vec<String>,
 }
 
 /// Expand Windows-style `%VAR%` environment variables in a path or directory string.
@@ -1609,7 +1616,7 @@ fn extract_execution_aliases(body: &str) -> Vec<String> {
     aliases
 }
 
-fn parse_manifest_applications(xml: &str) -> Vec<ManifestAppEntry> {
+pub(crate) fn parse_manifest_applications(xml: &str) -> Vec<ManifestAppEntry> {
     let cleaned = strip_xml_comments(xml);
     let mut entries = Vec::new();
     let mut pos = 0usize;
@@ -2373,12 +2380,151 @@ pub fn toggle_flip_main(state: State<AppState>) -> bool {
 
 #[tauri::command]
 pub fn focus_window(hwnd: isize) {
-    unsafe {
-        let win_hwnd = HWND(hwnd as *mut std::ffi::c_void);
-        if IsIconic(win_hwnd).as_bool() {
-            let _ = ShowWindow(win_hwnd, SW_RESTORE);
+    unsafe fn is_cloaked(h: HWND) -> bool {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            h,
+            DWMWINDOWATTRIBUTE(14), // DWMWA_CLOAKED
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        cloaked != 0
+    }
+
+    unsafe fn is_application_frame_window(h: HWND) -> bool {
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(h, &mut buf);
+        if len <= 0 {
+            return false;
         }
-        let _ = SetForegroundWindow(win_hwnd);
+        String::from_utf16_lossy(&buf[..len as usize]) == "ApplicationFrameWindow"
+    }
+
+    unsafe fn is_excluded_shell_class(h: HWND) -> bool {
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(h, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        crate::window_group::EXCLUDED_WINDOW_CLASSES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&cls))
+    }
+
+    /// Z-order list of normal, visible, non-minimized, non-cloaked, foreign app windows on the current desktop.
+    unsafe fn candidates() -> Vec<HWND> {
+        let own_pid = std::process::id();
+        let mut out = Vec::new();
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        while !cur.0.is_null() {
+            let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(cur, Some(&mut pid));
+            if IsWindowVisible(cur).as_bool()
+                && !IsIconic(cur).as_bool()
+                && !is_cloaked(cur)
+                && ex & WS_EX_TOOLWINDOW.0 == 0
+                && !is_excluded_shell_class(cur)
+                && GetWindowTextLengthW(cur) > 0
+                && pid != own_pid
+                && winvd::is_window_on_current_desktop(cur).unwrap_or(false)
+            {
+                out.push(cur);
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+        out
+    }
+
+    unsafe {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+
+        let win_hwnd = HWND(hwnd as *mut std::ffi::c_void);
+        if !IsWindow(win_hwnd).as_bool() {
+            return;
+        }
+
+        // Determine the currently active window. When the taskbar itself holds
+        // the foreground (it was just clicked), fall back to the Z-order top.
+        let list = candidates();
+        let fg = GetForegroundWindow();
+        let active = if list.contains(&fg) {
+            Some(fg)
+        } else {
+            list.first().copied()
+        };
+        if active == Some(win_hwnd) && !IsIconic(win_hwnd).as_bool() {
+            // Already active → minimize (via SC_MINIMIZE so UWP frames transition cleanly) and activate the next window
+            let _ = SendMessageTimeoutW(
+                win_hwnd,
+                WM_SYSCOMMAND,
+                WPARAM(SC_MINIMIZE as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                500,
+                None,
+            );
+            if !IsIconic(win_hwnd).as_bool() {
+                let _ = ShowWindow(win_hwnd, SW_MINIMIZE);
+            }
+            if let Some(next) = list.iter().find(|w| **w != win_hwnd) {
+                let _ = SetForegroundWindow(*next);
+            }
+            return;
+        }
+
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let has_wp = GetWindowPlacement(win_hwnd, &mut wp).is_ok();
+        let is_min =
+            IsIconic(win_hwnd).as_bool() || (has_wp && wp.showCmd == SW_SHOWMINIMIZED.0 as u32);
+        let on_current_desktop = winvd::is_window_on_current_desktop(win_hwnd).unwrap_or(true);
+
+        if is_min || (on_current_desktop && is_cloaked(win_hwnd)) {
+            if is_min {
+                let _ = ShowWindow(win_hwnd, SW_RESTORE);
+                if IsIconic(win_hwnd).as_bool() {
+                    let _ = SendMessageTimeoutW(
+                        win_hwnd,
+                        WM_SYSCOMMAND,
+                        WPARAM(SC_RESTORE as usize),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        500,
+                        None,
+                    );
+                }
+            }
+
+            // If a UWP ApplicationFrameWindow is still iconic or cloaked on the current desktop
+            // (e.g. its hosted process was suspended/terminated by PLM), activate via AUMID.
+            if (IsIconic(win_hwnd).as_bool() || (on_current_desktop && is_cloaked(win_hwnd)))
+                && is_application_frame_window(win_hwnd)
+            {
+                if let Some(aumid) = desktop::get_window_aumid(win_hwnd) {
+                    let _ = activate_app_by_aumid(&aumid, &[]);
+                }
+            }
+        }
+
+        // Bring to top and foreground (attach thread input if another process holds foreground)
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        if fg_thread != 0 && fg_thread != me {
+            let _ = AttachThreadInput(me, fg_thread, true);
+            let _ = BringWindowToTop(win_hwnd);
+            let _ = SetForegroundWindow(win_hwnd);
+            let _ = AttachThreadInput(me, fg_thread, false);
+        } else {
+            let _ = BringWindowToTop(win_hwnd);
+            let _ = SetForegroundWindow(win_hwnd);
+        }
     }
 }
 

@@ -1018,9 +1018,10 @@ async function updateDesktopIcons() {
               btn.classList.remove("dragging");
               taskbar.classList.remove("dragging-active");
             });
-            btn.addEventListener("click", (e) => {
+            btn.addEventListener("click", async (e) => {
               e.stopPropagation();
-              invoke("focus_window", { hwnd: app.hwnd });
+              await invoke("focus_window", { hwnd: app.hwnd });
+              setTimeout(updateDesktopIcons, 150);
             });
             btn.addEventListener("auxclick", (e) => {
               if (e.button === 1) {

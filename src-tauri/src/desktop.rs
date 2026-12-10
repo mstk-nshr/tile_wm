@@ -1,11 +1,14 @@
 use tauri::{Emitter, Manager};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmGetWindowAttribute;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Packaging::Appx::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -256,6 +259,18 @@ pub fn get_visible_windows() -> Vec<WindowInfo> {
     windows
 }
 
+unsafe fn is_excluded_window_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+    crate::window_group::EXCLUDED_WINDOW_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&class_name))
+}
+
 unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let windows = &mut *(lparam.0 as *mut Vec<WindowInfo>);
 
@@ -263,9 +278,9 @@ unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BO
         return TRUE;
     }
 
-    // Skip tool windows
+    // Skip tool windows and excluded shell / detached CoreWindow classes
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    if ex_style & (WS_EX_TOOLWINDOW.0 as i32) != 0 {
+    if ex_style & (WS_EX_TOOLWINDOW.0 as i32) != 0 || is_excluded_window_class(hwnd) {
         return TRUE;
     }
 
@@ -293,7 +308,7 @@ unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BO
 
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    let process_name = if pid > 0 {
+    let mut process_name = if pid > 0 {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if let Ok(proc) = handle {
             let mut buf = [0u16; 260];
@@ -316,6 +331,12 @@ unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BO
     } else {
         String::new()
     };
+
+    if process_name.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+        if let Some((real_name, _)) = resolve_uwp_window_process(hwnd, pid) {
+            process_name = real_name;
+        }
+    }
 
     let mut rect = RECT::default();
     let _ = GetWindowRect(hwnd, &mut rect);
@@ -804,8 +825,175 @@ fn find_best_logo_file(
     candidates.into_iter().next().map(|(_, path)| path)
 }
 
-fn get_uwp_icon_base64(hwnd: HWND) -> Option<String> {
-    let pid = get_uwp_process_id(hwnd).or_else(|| {
+fn get_package_install_path_by_family(package_family_name: &str) -> Option<std::path::PathBuf> {
+    let family_wide: Vec<u16> = package_family_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut count = 0u32;
+        let mut buf_len = 0u32;
+        let _ = GetPackagesByPackageFamily(
+            PCWSTR::from_raw(family_wide.as_ptr()),
+            &mut count,
+            None,
+            &mut buf_len,
+            PWSTR::null(),
+        );
+        if count == 0 || buf_len == 0 {
+            return None;
+        }
+
+        let mut ptrs: Vec<PWSTR> = vec![PWSTR::null(); count as usize];
+        let mut buf: Vec<u16> = vec![0u16; buf_len as usize];
+        if GetPackagesByPackageFamily(
+            PCWSTR::from_raw(family_wide.as_ptr()),
+            &mut count,
+            Some(ptrs.as_mut_ptr()),
+            &mut buf_len,
+            PWSTR::from_raw(buf.as_mut_ptr()),
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        for ptr in ptrs.iter().take(count as usize) {
+            if !ptr.is_null() {
+                if let Ok(full_name) = ptr.to_string() {
+                    if let Some(install_path) = get_package_install_path(&full_name) {
+                        if install_path.join("AppxManifest.xml").is_file() {
+                            return Some(install_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Obtain the ApplicationUserModelId (AUMID) associated with `hwnd`.
+///
+/// Primary lookup reads `PKEY_AppUserModel_ID` from `SHGetPropertyStoreForWindow`,
+/// which succeeds on `ApplicationFrameWindow` even while minimized (when Windows Shell
+/// has detached `Windows.UI.Core.CoreWindow` from the frame). Falls back to reading
+/// `GetApplicationUserModelId` from the hosted UWP child process if present.
+pub(crate) fn get_window_aumid(hwnd: HWND) -> Option<String> {
+    const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid: 5,
+    };
+
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) {
+            if let Ok(pv) = store.GetValue(&PKEY_APPUSERMODEL_ID) {
+                let aumid = pv.to_string().trim().to_string();
+                if !aumid.is_empty() {
+                    return Some(aumid);
+                }
+            }
+        }
+
+        if let Some(real_pid) = get_uwp_process_id(hwnd) {
+            if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, real_pid) {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                let err = GetApplicationUserModelId(proc, &mut len, PWSTR(buf.as_mut_ptr()));
+                let _ = CloseHandle(proc);
+                if err == ERROR_SUCCESS && len > 0 {
+                    let s = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)])
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Parse an AUMID (`<PackageFamilyName>!<AppId>`) and resolve the hosted UWP
+/// application's `(process_name, process_path, package_install_dir)`.
+pub(crate) fn resolve_uwp_app_from_aumid(
+    aumid: &str,
+) -> Option<(String, String, std::path::PathBuf)> {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (family_name, app_id_opt) = match trimmed.split_once('!') {
+        Some((fam, app_id)) => (fam.trim(), Some(app_id.trim())),
+        None => (trimmed, None),
+    };
+    if family_name.is_empty() {
+        return None;
+    }
+
+    let pkg_dir = get_package_install_path_by_family(family_name)?;
+    let manifest_path = pkg_dir.join("AppxManifest.xml");
+    if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
+        let entries = crate::commands::parse_manifest_applications(&xml);
+        let matched = app_id_opt
+            .and_then(|id| entries.iter().find(|e| e.id.eq_ignore_ascii_case(id)))
+            .or_else(|| {
+                if entries.len() == 1 {
+                    entries.first()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| entries.first());
+
+        if let Some(entry) = matched {
+            let rel_exe = entry.executable.trim().replace('/', "\\");
+            if !rel_exe.is_empty() {
+                let full_path = pkg_dir.join(&rel_exe);
+                let full_str = full_path.to_string_lossy().to_string();
+                let exe_name = full_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| family_name.to_string());
+                return Some((exe_name, full_str, pkg_dir));
+            }
+        }
+    }
+
+    Some((family_name.to_string(), String::new(), pkg_dir))
+}
+
+/// Resolve the real UWP `(process_name, process_path)` hosted by an `ApplicationFrameHost.exe`
+/// window, working both when normal (via child `CoreWindow` PID) and when minimized
+/// (via `PKEY_AppUserModel_ID` on the `ApplicationFrameWindow`).
+pub(crate) fn resolve_uwp_window_process(
+    hwnd: HWND,
+    frame_host_pid: u32,
+) -> Option<(String, String)> {
+    if let Some(real_path) = get_real_uwp_process_path(hwnd, frame_host_pid) {
+        let real_name = std::path::Path::new(&real_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !real_name.is_empty() && !real_name.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+            return Some((real_name, real_path));
+        }
+    }
+
+    if let Some(aumid) = get_window_aumid(hwnd) {
+        if let Some((exe_name, exe_path, _)) = resolve_uwp_app_from_aumid(&aumid) {
+            return Some((exe_name, exe_path));
+        }
+    }
+
+    None
+}
+
+fn get_uwp_package_dir_for_window(hwnd: HWND) -> Option<std::path::PathBuf> {
+    let pid_opt = get_uwp_process_id(hwnd).or_else(|| {
         let mut pid = 0u32;
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -815,10 +1003,30 @@ fn get_uwp_icon_base64(hwnd: HWND) -> Option<String> {
         } else {
             None
         }
-    })?;
+    });
 
-    let package_name = get_package_name_for_pid(pid)?;
-    let package_dir = get_package_install_path(&package_name)?;
+    if let Some(pid) = pid_opt {
+        if let Some(package_name) = get_package_name_for_pid(pid) {
+            if let Some(dir) = get_package_install_path(&package_name) {
+                return Some(dir);
+            }
+        }
+    }
+
+    if let Some(aumid) = get_window_aumid(hwnd) {
+        let family_name = aumid.split('!').next().unwrap_or("").trim();
+        if !family_name.is_empty() {
+            if let Some(dir) = get_package_install_path_by_family(family_name) {
+                return Some(dir);
+            }
+        }
+    }
+
+    None
+}
+
+fn get_uwp_icon_base64(hwnd: HWND) -> Option<String> {
+    let package_dir = get_uwp_package_dir_for_window(hwnd)?;
     let manifest_path = package_dir.join("AppxManifest.xml");
     let logo_paths = parse_logo_paths_from_manifest(&manifest_path);
 
@@ -893,7 +1101,7 @@ unsafe extern "system" fn enum_all_windows_callback(hwnd: HWND, lparam: LPARAM) 
     }
 
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    if ex_style & (WS_EX_TOOLWINDOW.0 as i32) != 0 {
+    if ex_style & (WS_EX_TOOLWINDOW.0 as i32) != 0 || is_excluded_window_class(hwnd) {
         return TRUE;
     }
 
@@ -927,13 +1135,10 @@ unsafe extern "system" fn enum_all_windows_callback(hwnd: HWND, lparam: LPARAM) 
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
 
-            if process_name == "ApplicationFrameHost.exe" {
-                if let Some(real_path) = get_real_uwp_process_path(hwnd, pid) {
+            if process_name.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+                if let Some((real_name, real_path)) = resolve_uwp_window_process(hwnd, pid) {
+                    process_name = real_name;
                     process_path = real_path;
-                    process_name = std::path::Path::new(&process_path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
                 }
             }
         }
@@ -941,6 +1146,28 @@ unsafe extern "system" fn enum_all_windows_callback(hwnd: HWND, lparam: LPARAM) 
 
     windows.push((hwnd, title, process_name, process_path));
     TRUE
+}
+
+/// Pure predicate deciding whether a DWM-cloaked window should be skipped from the
+/// per-desktop taskbar icon list.
+/// - Minimized windows are always kept (even if cloaked on another desktop or UWP frame).
+/// - App-cloaked windows (`DWM_CLOAKED_APP = 0x1`, e.g. pre-warmed background UWP frames)
+///   are skipped when not minimized.
+/// - Any cloaked, non-minimized window on the *current* desktop is invisible to the user
+///   and skipped, whereas shell-cloaked (`DWM_CLOAKED_SHELL = 0x2`) windows on *other*
+///   virtual desktops are kept because Windows cloaks inactive virtual desktops.
+pub fn should_skip_cloaked_desktop_app(
+    cloak_flags: u32,
+    is_minimized: bool,
+    on_current_desktop: bool,
+) -> bool {
+    if is_minimized || cloak_flags == 0 {
+        return false;
+    }
+    if (cloak_flags & 0x1) != 0 {
+        return true;
+    }
+    on_current_desktop
 }
 
 /// Returns true if a window should always be hidden from the per-desktop icon list.
@@ -954,6 +1181,7 @@ pub fn is_desktop_app_list_excluded(process_name: &str, title: &str) -> bool {
 
 pub fn get_all_desktops_apps() -> std::collections::HashMap<i32, Vec<DesktopApp>> {
     let mut map: std::collections::HashMap<i32, Vec<DesktopApp>> = std::collections::HashMap::new();
+    let current_desktop = get_current_desktop_number();
 
     let mut windows: Vec<(HWND, String, String, String)> = Vec::new();
     unsafe {
@@ -968,9 +1196,24 @@ pub fn get_all_desktops_apps() -> std::collections::HashMap<i32, Vec<DesktopApp>
             continue;
         }
 
+        let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
+        let mut cloak_flags: u32 = 0;
+        unsafe {
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(14), // DWMWA_CLOAKED
+                &mut cloak_flags as *mut u32 as *mut std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+
         if let Ok(desktop) = winvd::get_desktop_by_window(hwnd) {
             if let Ok(desktop_idx) = desktop.get_index() {
                 let desktop_num = (desktop_idx + 1) as i32;
+                let on_current = current_desktop == Some(desktop_num);
+                if should_skip_cloaked_desktop_app(cloak_flags, is_minimized, on_current) {
+                    continue;
+                }
 
                 let apps = map.entry(desktop_num).or_default();
                 if !apps.iter().any(|app| app.hwnd == hwnd.0 as isize) {
@@ -999,7 +1242,6 @@ pub fn get_all_desktops_apps() -> std::collections::HashMap<i32, Vec<DesktopApp>
                         }
                     }
 
-                    let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
                     let is_topmost = unsafe {
                         (GetWindowLongW(hwnd, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as i32)) != 0
                     };
@@ -1248,5 +1490,133 @@ mod tests {
             "foo.txt のプロパティ"
         ));
         assert!(!is_desktop_app_list_excluded("charmap.exe", "文字コード表"));
+    }
+
+    #[test]
+    fn should_skip_cloaked_desktop_app_handles_minimized_prewarmed_and_other_desktops() {
+        // Uncloaked normal window -> keep
+        assert!(!should_skip_cloaked_desktop_app(0, false, true));
+        assert!(!should_skip_cloaked_desktop_app(0, false, false));
+
+        // Minimized windows (even if cloaked on current or other desktop) -> keep
+        assert!(!should_skip_cloaked_desktop_app(0, true, true));
+        assert!(!should_skip_cloaked_desktop_app(2, true, true));
+        assert!(!should_skip_cloaked_desktop_app(2, true, false));
+        assert!(!should_skip_cloaked_desktop_app(1, true, true));
+
+        // App-cloaked (DWM_CLOAKED_APP = 1) non-minimized window (pre-warmed UWP) -> skip
+        assert!(should_skip_cloaked_desktop_app(1, false, true));
+        assert!(should_skip_cloaked_desktop_app(1, false, false));
+        assert!(should_skip_cloaked_desktop_app(3, false, false));
+
+        // Shell-cloaked (DWM_CLOAKED_SHELL = 2) non-minimized:
+        // - on current desktop (hidden ghost) -> skip
+        // - on other virtual desktop (normal window on inactive desktop) -> keep
+        assert!(should_skip_cloaked_desktop_app(2, false, true));
+        assert!(!should_skip_cloaked_desktop_app(2, false, false));
+    }
+
+    #[test]
+    fn resolves_windows_settings_uwp_app_from_aumid() {
+        let aumid =
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+        let Some((exe_name, exe_path, pkg_dir)) = resolve_uwp_app_from_aumid(aumid) else {
+            return;
+        };
+        assert!(exe_name.eq_ignore_ascii_case("SystemSettings.exe"));
+        assert!(exe_path
+            .to_ascii_lowercase()
+            .ends_with("systemsettings.exe"));
+        assert!(pkg_dir.join("AppxManifest.xml").is_file());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_windows_settings_minimize_and_restore_roundtrip() {
+        // Find any currently open Windows Settings window via get_all_desktops_apps()
+        let before = get_all_desktops_apps();
+        let found = before.iter().find_map(|(&desk, apps)| {
+            apps.iter()
+                .find(|a| a.process_name.eq_ignore_ascii_case("SystemSettings.exe"))
+                .cloned()
+                .map(|a| (desk, a))
+        });
+        let Some((desk, app_before)) = found else {
+            println!("SystemSettings.exe not currently open; skipping live check");
+            return;
+        };
+        let hwnd = HWND(app_before.hwnd as *mut std::ffi::c_void);
+        println!(
+            "BEFORE: desk={} hwnd=0x{:X} name={} path={} is_uwp={} is_min={} icon_len={:?}",
+            desk,
+            app_before.hwnd,
+            app_before.process_name,
+            app_before.process_path,
+            app_before.is_uwp,
+            app_before.is_minimized,
+            app_before.icon_base64.as_ref().map(|s| s.len())
+        );
+
+        // Ensure it starts restored & active so we test active->minimize->restore
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            crate::commands::focus_window(app_before.hwnd);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        unsafe {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+
+        // 1. Click icon while active -> must minimize
+        crate::commands::focus_window(app_before.hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            unsafe { IsIconic(hwnd).as_bool() },
+            "Settings window should be minimized after clicking active icon"
+        );
+
+        // 2. Poll get_all_desktops_apps() while minimized -> must keep EXACT SAME ApplicationFrameWindow HWND!
+        let during = get_all_desktops_apps();
+        let minimized_entries: Vec<&DesktopApp> = during
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|a| a.process_name.eq_ignore_ascii_case("SystemSettings.exe"))
+            .collect();
+        println!("DURING MINIMIZED: entries={}", minimized_entries.len());
+        for e in &minimized_entries {
+            println!(
+                "  entry hwnd=0x{:X} is_min={} is_uwp={} icon_some={}",
+                e.hwnd,
+                e.is_minimized,
+                e.is_uwp,
+                e.icon_base64.is_some()
+            );
+        }
+        assert_eq!(minimized_entries.len(), 1);
+        assert_eq!(minimized_entries[0].hwnd, app_before.hwnd);
+        assert!(minimized_entries[0].is_minimized);
+        assert!(minimized_entries[0].is_uwp);
+        assert!(minimized_entries[0].icon_base64.is_some());
+
+        // 3. Click icon while minimized (using the HWND returned by get_all_desktops_apps()) -> must restore!
+        crate::commands::focus_window(minimized_entries[0].hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            unsafe { !IsIconic(hwnd).as_bool() },
+            "Settings window must be restored (non-iconic) after clicking minimized icon"
+        );
+
+        let after = get_all_desktops_apps();
+        let restored_entry = after
+            .values()
+            .flat_map(|v| v.iter())
+            .find(|a| a.hwnd == app_before.hwnd)
+            .expect("Restored Settings window still in desktop apps");
+        assert!(!restored_entry.is_minimized);
+        println!(
+            "AFTER RESTORE: hwnd=0x{:X} is_min={}",
+            restored_entry.hwnd, restored_entry.is_minimized
+        );
     }
 }
