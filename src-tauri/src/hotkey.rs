@@ -635,45 +635,19 @@ fn fire_fit(hwnd: HWND) {
 /// フォアグラウンドウィンドウを隣のデスクトップに移動し、
 /// 移動先のデスクトップに切り替えた後、そのウィンドウにフォーカスを戻す。
 fn fire_move(direction: i32, target_hwnd: HWND) {
-    let desktops = match winvd::get_desktops() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("[tile_wm] Failed to get desktops: {:?}", e);
+    let (current_index, count) = match crate::vdesk::current_and_count() {
+        Some(v) if v.1 > 0 => v,
+        _ => {
+            eprintln!("[tile_wm] Failed to get current desktop");
             return;
         }
     };
 
-    let current_desktop = match winvd::get_current_desktop() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("[tile_wm] Failed to get current desktop: {:?}", e);
-            return;
-        }
-    };
-
-    // Find index of current desktop
-    let mut current_index = None;
-    for (i, d) in desktops.iter().enumerate() {
-        if d == &current_desktop {
-            current_index = Some(i);
-            break;
-        }
-    }
-
-    let current_index = match current_index {
-        Some(i) => i,
-        None => {
-            eprintln!("[tile_wm] Current desktop not found in list");
-            return;
-        }
-    };
-
-    let n = desktops.len() as i32;
+    let n = count as i32;
     let target_index = (current_index as i32 + direction).rem_euclid(n) as usize;
-    let target_desktop = &desktops[target_index];
 
     // ── Step 1: ウィンドウを目的のデスクトップへ移動 ──
-    if let Err(e) = winvd::move_window_to_desktop(*target_desktop, &target_hwnd) {
+    if let Err(e) = crate::vdesk::move_window_to(target_hwnd, target_index) {
         eprintln!("[tile_wm] Failed to move window: {:?}", e);
     }
 
@@ -681,7 +655,7 @@ fn fire_move(direction: i32, target_hwnd: HWND) {
     std::thread::sleep(std::time::Duration::from_millis(50));
 
     // ── Step 2: デスクトップを切り替え ──
-    if let Err(e) = winvd::switch_desktop(*target_desktop) {
+    if let Err(e) = crate::vdesk::switch_to(target_index) {
         eprintln!("[tile_wm] Failed to switch desktop: {:?}", e);
     }
 

@@ -281,25 +281,11 @@ pub fn switch_desktop(number: i32, state: State<AppState>, app: tauri::AppHandle
         return true;
     }
 
-    let desktops = match winvd::get_desktops() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("[tile_wm] switch_desktop: failed to get desktops: {:?}", e);
-            return false;
-        }
-    };
-
-    let target_index = (number - 1) as usize;
-    if target_index < desktops.len() {
-        if let Err(e) = winvd::switch_desktop(desktops[target_index]) {
-            eprintln!("[tile_wm] switch_desktop: failed to switch: {:?}", e);
-            return false;
-        }
-    } else {
-        eprintln!(
-            "[tile_wm] switch_desktop: index {} out of bounds",
-            target_index
-        );
+    if number < 1 {
+        return false;
+    }
+    if let Err(e) = crate::vdesk::switch_to((number - 1) as usize) {
+        eprintln!("[tile_wm] switch_desktop: failed to switch: {}", e);
         return false;
     }
 
@@ -1963,12 +1949,9 @@ pub fn capture_current_desktop_apps(current_desktop: i32) -> Vec<config::AppConf
 
     for w in raw_windows {
         let hwnd = HWND(w.hwnd as *mut std::ffi::c_void);
-        let on_current_desktop = match winvd::get_desktop_by_window(hwnd) {
-            Ok(d) => d
-                .get_index()
-                .map(|idx| (idx + 1) as i32 == current_desktop)
-                .unwrap_or(!w.is_cloaked),
-            Err(_) => !w.is_cloaked,
+        let on_current_desktop = match crate::vdesk::window_desktop_index(hwnd) {
+            Some(idx) => (idx + 1) as i32 == current_desktop,
+            None => !w.is_cloaked,
         };
 
         let width = w.rect.2 - w.rect.0;
@@ -2429,7 +2412,7 @@ pub fn focus_window(hwnd: isize) {
                 && !is_excluded_shell_class(cur)
                 && GetWindowTextLengthW(cur) > 0
                 && pid != own_pid
-                && winvd::is_window_on_current_desktop(cur).unwrap_or(false)
+                && crate::vdesk::is_window_on_current(cur).unwrap_or(false)
             {
                 out.push(cur);
             }
@@ -2483,7 +2466,7 @@ pub fn focus_window(hwnd: isize) {
         let has_wp = GetWindowPlacement(win_hwnd, &mut wp).is_ok();
         let is_min =
             IsIconic(win_hwnd).as_bool() || (has_wp && wp.showCmd == SW_SHOWMINIMIZED.0 as u32);
-        let on_current_desktop = winvd::is_window_on_current_desktop(win_hwnd).unwrap_or(true);
+        let on_current_desktop = crate::vdesk::is_window_on_current(win_hwnd).unwrap_or(true);
 
         if is_min || (on_current_desktop && is_cloaked(win_hwnd)) {
             if is_min {
@@ -2586,17 +2569,12 @@ pub fn close_window(hwnd: isize) {
 
 #[tauri::command]
 pub fn move_window_to_desktop(hwnd: isize, desktop_number: i32) -> Result<(), String> {
-    let desktops = winvd::get_desktops().map_err(|e| format!("get_desktops: {:?}", e))?;
-    let target_index = (desktop_number - 1) as usize;
-    if target_index >= desktops.len() {
+    if desktop_number < 1 {
         return Err(format!("desktop_number {} out of bounds", desktop_number));
     }
-    let desktop = &desktops[target_index];
-
     let win_hwnd = HWND(hwnd as *mut std::ffi::c_void);
-    winvd::move_window_to_desktop(*desktop, &win_hwnd)
-        .map_err(|e| format!("move_window_to_desktop failed: {:?}", e))?;
-    Ok(())
+    crate::vdesk::move_window_to(win_hwnd, (desktop_number - 1) as usize)
+        .map_err(|e| format!("move_window_to_desktop failed: {}", e))
 }
 
 #[tauri::command]

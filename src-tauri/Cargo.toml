@@ -1,6 +1,6 @@
 [package]
 name = "tile_wm"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 
 [lib]
@@ -37,6 +37,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Controls",
     "Win32_UI_Accessibility",
     "Win32_Security",
+    "Win32_System_RemoteDesktop",
 ] }
 log = "0.4"
 open = "5"

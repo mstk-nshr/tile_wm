@@ -1,10 +1,9 @@
 use tauri::{Emitter, Manager};
-use windows::core::{w, GUID, PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmGetWindowAttribute;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Packaging::Appx::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
@@ -12,158 +11,19 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Windows レジストリから現在の仮想デスクトップ番号（1-based）を取得する。
-/// レジストリキー:
-///   HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops
-///   - CurrentVirtualDesktop : REG_SZ  (現在のデスクトップ GUID 文字列)
-///   - VirtualDesktopIDs     : REG_BINARY (全デスクトップ GUID を連結したバイナリ)
+/// Current virtual desktop number (1-based). Works on Windows 11 21H2 and newer.
 pub fn get_current_desktop_number() -> Option<i32> {
-    unsafe {
-        let mut key = HKEY::default();
-        let path = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
-        if RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &mut key).is_err() {
-            return None;
-        }
-
-        // --- CurrentVirtualDesktop ---
-        let mut value_type = REG_VALUE_TYPE::default();
-        let mut buf_size: u32 = 0;
-        if RegQueryValueExW(
-            key,
-            w!("CurrentVirtualDesktop"),
-            None,
-            Some(&mut value_type),
-            None,
-            Some(&mut buf_size),
-        )
-        .is_err()
-        {
-            let _ = RegCloseKey(key);
-            return None;
-        }
-
-        let mut val_buf = vec![0u8; buf_size as usize];
-        if RegQueryValueExW(
-            key,
-            w!("CurrentVirtualDesktop"),
-            None,
-            Some(&mut value_type),
-            Some(val_buf.as_mut_ptr()),
-            Some(&mut buf_size),
-        )
-        .is_err()
-        {
-            let _ = RegCloseKey(key);
-            return None;
-        }
-
-        let cur_guid_bin = if value_type == REG_BINARY {
-            if val_buf.len() != 16 {
-                let _ = RegCloseKey(key);
-                return None;
-            }
-            val_buf
-        } else if value_type == REG_SZ {
-            let u16_chars = val_buf
-                .chunks_exact(2)
-                .map(|chunk| u16::from_ne_bytes([chunk[0], chunk[1]]))
-                .collect::<Vec<u16>>();
-            let len = u16_chars
-                .iter()
-                .position(|&x| x == 0)
-                .unwrap_or(u16_chars.len());
-            let guid_str = String::from_utf16_lossy(&u16_chars[..len]);
-            let bin = parse_guid_string(&guid_str);
-            if bin.is_none() {
-                let _ = RegCloseKey(key);
-                return None;
-            }
-            bin.unwrap()
-        } else {
-            let _ = RegCloseKey(key);
-            return None;
-        };
-
-        // --- VirtualDesktopIDs (REG_BINARY) ---
-        let mut bin_size: u32 = 0;
-        let mut value_type2 = REG_VALUE_TYPE::default();
-        if RegQueryValueExW(
-            key,
-            w!("VirtualDesktopIDs"),
-            None,
-            Some(&mut value_type2),
-            None,
-            Some(&mut bin_size),
-        )
-        .is_err()
-        {
-            let _ = RegCloseKey(key);
-            return None;
-        }
-
-        let mut bin_buf: Vec<u8> = vec![0u8; bin_size as usize];
-        let mut value_type3 = REG_VALUE_TYPE::default();
-        if RegQueryValueExW(
-            key,
-            w!("VirtualDesktopIDs"),
-            None,
-            Some(&mut value_type3),
-            Some(bin_buf.as_mut_ptr()),
-            Some(&mut bin_size),
-        )
-        .is_err()
-        {
-            let _ = RegCloseKey(key);
-            return None;
-        }
-        let _ = RegCloseKey(key);
-
-        // 16 バイトずつ走査してインデックスを探す
-        for (i, chunk) in bin_buf.chunks(16).enumerate() {
-            if chunk.len() == 16 && chunk == cur_guid_bin.as_slice() {
-                return Some((i + 1) as i32); // 1-based
-            }
-        }
-
-        None
-    }
+    crate::vdesk::registry_current_number()
 }
 
-/// Windows レジストリから仮想デスクトップの総数（1-based の最大番号）を取得する。
-/// VirtualDesktopIDs のバイナリから 16 バイトチャンク数を数える。
+/// Total virtual desktop count.
 pub fn get_desktop_count() -> Option<i32> {
-    unsafe {
-        let mut key = HKEY::default();
-        let path = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
-        if RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &mut key).is_err() {
-            return None;
-        }
-
-        let mut bin_size: u32 = 0;
-        let mut value_type = REG_VALUE_TYPE::default();
-        if RegQueryValueExW(
-            key,
-            w!("VirtualDesktopIDs"),
-            None,
-            Some(&mut value_type),
-            None,
-            Some(&mut bin_size),
-        )
-        .is_err()
-        {
-            let _ = RegCloseKey(key);
-            return None;
-        }
-
-        let _ = RegCloseKey(key);
-        // 各デスクトップは 16 バイトの GUID
-        Some((bin_size / 16) as i32)
-    }
+    crate::vdesk::registry_desktop_count()
 }
 
 /// GUID 文字列 "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" を
 /// 16 バイトのバイナリ GUID に変換する。
-fn parse_guid_string(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn parse_guid_string(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
     let s = s.strip_prefix('{').unwrap_or(s);
     let s = s.strip_suffix('}').unwrap_or(s);
@@ -1207,8 +1067,8 @@ pub fn get_all_desktops_apps() -> std::collections::HashMap<i32, Vec<DesktopApp>
             );
         }
 
-        if let Ok(desktop) = winvd::get_desktop_by_window(hwnd) {
-            if let Ok(desktop_idx) = desktop.get_index() {
+        if let Some(desktop_idx) = crate::vdesk::window_desktop_index(hwnd) {
+            {
                 let desktop_num = (desktop_idx + 1) as i32;
                 let on_current = current_desktop == Some(desktop_num);
                 if should_skip_cloaked_desktop_app(cloak_flags, is_minimized, on_current) {

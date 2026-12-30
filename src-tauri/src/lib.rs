@@ -7,6 +7,7 @@ mod hotkey;
 mod layout_picker;
 mod spacing_resize;
 mod stack_bar;
+mod vdesk;
 pub mod tiling;
 mod win_event;
 mod window_group;
